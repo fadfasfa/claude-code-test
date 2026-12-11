@@ -125,6 +125,33 @@ def _report(timeline: Path, truth_file: Path, **overrides: object) -> dict:
     return build_overlay_truth_report(timeline, truth_file, **arguments)
 
 
+def test_four_slot_truth_requires_four_independent_labels_and_ready_ids(tmp_path):
+    timeline_row = _timeline_row(1, captured_at=100.0, ids=("a", "b", "c", "d"), generations=(1, 1, 1, 1))
+    timeline_row["slot_count"] = 4
+    timeline = _write_timeline(tmp_path / "timeline.jsonl", [timeline_row])
+    truth = _truth(tmp_path, [("capture-a", 1, 100.0, "a.png")])
+    truth["slot_count"] = 4
+    truth_file = _write_json(tmp_path / "truth.json", truth)
+
+    partial = _report(timeline, truth_file)
+    assert not partial["passed"]
+    assert not partial["all_four_correct"]["passed"]
+    assert "human_truth_missing_or_ambiguous" in partial["qualification_errors"]
+
+    truth["truth_spans"].append({**truth["truth_spans"][-1], "slot": 3, "augment_id": "d", "name": "D"})
+    _write_json(truth_file, truth)
+    correct = _report(timeline, truth_file)
+    assert correct["passed"]
+    assert correct["all_four_correct"]["passed"]
+    assert correct["all_three_correct"]["count"] == 0
+
+    timeline_row["slots"][3]["augment_id"] = "mismatch"
+    _write_timeline(timeline, [timeline_row])
+    wrong = _report(timeline, truth_file)
+    assert not wrong["passed"]
+    assert wrong["false_ready"]["records"][0]["slot"] == 3
+
+
 def test_missing_explicit_truth_is_json_unqualified(tmp_path: Path) -> None:
     timeline = _write_timeline(tmp_path / "timeline.jsonl", [_timeline_row(1, captured_at=10.0)])
     missing = tmp_path / "missing-truth.json"

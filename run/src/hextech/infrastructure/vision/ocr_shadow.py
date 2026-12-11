@@ -1,6 +1,6 @@
 """卡名 ROI 的 recognition-only OCR Shadow 运行时。
 
-本模块只在单独 CPU 线程中识别现有三个卡名 ROI，并把结果写入私有诊断字段。
+本模块在单独 CPU 线程中识别卡名 ROI，并把结果写入私有证据字段。
 它不拥有场景检测、候选生成、READY、槽位替换或公共 Overlay event。
 """
 
@@ -43,6 +43,7 @@ from hextech.infrastructure.vision.ocr_vocabulary import (
     normalize_ocr_text,
 )
 from hextech.modules.data.ports.paths import resource_path
+from hextech.modules.vision.events import MAX_SLOT_COUNT
 
 
 OCR_SHADOW_ENABLED_ENV = "HEXTECH_OCR_SHADOW_ENABLED"
@@ -61,6 +62,9 @@ OCR_LATENCY_WINDOW = 512
 # 都开跑会把主链 P95 拉高；保留最新批次并限频，既能持续采样又不抢占 READY。
 OCR_MIN_BATCH_INTERVAL_SECONDS = 5.0
 OCR_PRODUCTION_MIN_CONFIDENCE = 0.95
+OCR_PRODUCTION_BATCH_LIMIT = 3
+
+
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -261,10 +265,20 @@ class OcrShadowRuntime:
         """绑定下一次 observe 的生产证据上下文；observe/off 模式不会消费。"""
 
         with self._lock:
+            generations = tuple(max(1, int(value)) for value in slot_generations)
+            # Keep FIFO positions when coalescing same-slot work. Jobs bound to a retired
+            # epoch or generation no longer compete with current slots for the next batch.
+            valid = {(session_id, selection_epoch, index, generation)
+                     for index, generation in enumerate(generations[:MAX_SLOT_COUNT])}
+            for work_key in tuple(self._production_tasks):
+                if work_key not in valid:
+                    task = self._production_tasks.pop(work_key)
+                    self._inflight.difference_update(task.inflight_keys)
+                    self._queue_drops += 1
             self._production_context = {
                 "session_id": str(session_id or ""),
                 "selection_epoch": max(0, int(selection_epoch)),
-                "slot_generations": tuple(max(1, int(value)) for value in slot_generations),
+                "slot_generations": generations[:MAX_SLOT_COUNT],
                 "captured_frame_id": max(0, int(captured_frame_id)),
                 "captured_at": float(captured_at or 0.0),
             }
@@ -314,7 +328,7 @@ class OcrShadowRuntime:
                 if self._production_tasks:
                     selected: list[_OcrBatch] = []
                     dequeued_at = time.monotonic()
-                    while self._production_tasks and len(selected) < 3:
+                    while self._production_tasks and len(selected) < OCR_PRODUCTION_BATCH_LIMIT:
                         work_key, pending = self._production_tasks.popitem(last=False)
                         age = max(0.0, dequeued_at - pending.submitted_at)
                         self._scheduler_timing.record_queue_wait(production=True, seconds=age)

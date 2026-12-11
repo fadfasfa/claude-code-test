@@ -23,6 +23,7 @@ from hextech.contracts.identifiers import optional_augment_id, optional_champion
 from hextech.modules.data.ports import SnapshotViewPort
 from hextech.modules.recommendation import RecommendationService
 from hextech.modules.session import SessionCoordinator
+from hextech.modules.vision.events import event_slot_count
 
 
 def _coerce_float(value: object, default: float) -> float:
@@ -100,7 +101,8 @@ def vision_selection_from_runtime(payload: Mapping[str, Any], *, fallback_sessio
     source: Mapping[str, Any] = source_value if isinstance(source_value, Mapping) else {}
     session_id = str(source.get("session_id") or fallback_session_id).strip()
     epoch = _coerce_positive_int(source.get("selection_epoch"))
-    if not session_id or epoch <= 0:
+    slot_count = event_slot_count(payload)
+    if not session_id or epoch <= 0 or not slot_count:
         return None
     try:
         scene_state = VisionSceneState(str(source.get("scene_state") or "absent"))
@@ -109,7 +111,7 @@ def vision_selection_from_runtime(payload: Mapping[str, Any], *, fallback_sessio
     raw_slots_value = payload.get("slots")
     slots_value: list[Any] = raw_slots_value if isinstance(raw_slots_value, list) else []
     slots: list[VisionSlot] = []
-    for index in range(3):
+    for index in range(slot_count):
         raw_value = slots_value[index] if index < len(slots_value) else None
         raw: Mapping[str, Any] = raw_value if isinstance(raw_value, Mapping) else {}
         try:

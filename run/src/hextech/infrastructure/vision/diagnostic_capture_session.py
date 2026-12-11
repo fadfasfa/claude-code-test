@@ -23,8 +23,9 @@ from typing import Any
 from PIL import Image
 
 from hextech.infrastructure.vision.capture_geometry import capture_regions_valid
-from hextech.infrastructure.vision.sidecar_common import LayoutTransform, SLOT_COUNT, apply_transform
-from hextech.infrastructure.vision.sidecar_scene_geometry import resolve_roi_preset
+from hextech.infrastructure.vision.sidecar_common import LayoutTransform, apply_transform
+from hextech.infrastructure.vision.sidecar_scene_geometry import observed_recognition_boxes, resolve_roi_preset
+from hextech.modules.vision.events import MAX_SLOT_COUNT, event_slot_count, observed_slot_panels
 from hextech.modules.session.selection_diagnostics import _reject_reparse_path as _reject_reparse_path
 
 
@@ -390,6 +391,9 @@ class DiagnosticCaptureSession:
         event = draft.event
         source = event.get("source") if isinstance(event.get("source"), Mapping) else {}
         timing = event.get("timing") if isinstance(event.get("timing"), Mapping) else {}
+        slot_count = event_slot_count(event)
+        if not slot_count:
+            raise ValueError("invalid_slot_count")
         frame = draft.frame
         if frame is not None:
             rect = _int_list(source.get("client_rect"), length=4)
@@ -434,8 +438,14 @@ class DiagnosticCaptureSession:
                 scale=float(transform_mapping.get("scale") or 1.0),
             )
             preset = resolve_roi_preset(*frame.size, preset=_safe_text(source.get("preset"), limit=40) or "auto")
-            icon_boxes = [apply_transform(box, frame.size, transform) for box in preset.slots[:SLOT_COUNT]]
-            name_boxes = [apply_transform(box, frame.size, transform) for box in preset.name_slots[:SLOT_COUNT]]
+            if slot_count == MAX_SLOT_COUNT:
+                panels = observed_slot_panels(source)
+                if not panels:
+                    raise ValueError("observed_card_geometry_missing")
+                icon_boxes, name_boxes = observed_recognition_boxes(panels, frame.size, preset)
+            else:
+                icon_boxes = [apply_transform(box, frame.size, transform) for box in preset.slots]
+                name_boxes = [apply_transform(box, frame.size, transform) for box in preset.name_slots]
             if not capture_regions_valid(frame, (*icon_boxes, *name_boxes)):
                 raise ValueError("roi_outside_valid_capture")
             for kind, boxes in (("icon", icon_boxes), ("name", name_boxes)):
@@ -449,7 +459,7 @@ class DiagnosticCaptureSession:
         raw_slots = event.get("_raw_slots") if isinstance(event.get("_raw_slots"), list) else []
         rendered_slots = event.get("slots") if isinstance(event.get("slots"), list) else []
         slots: list[dict[str, Any]] = []
-        for index in range(SLOT_COUNT):
+        for index in range(slot_count):
             raw = raw_slots[index] if index < len(raw_slots) and isinstance(raw_slots[index], Mapping) else {}
             rendered = (
                 rendered_slots[index]
@@ -562,8 +572,10 @@ class DiagnosticCaptureSession:
                         else None
                     ),
                 },
-                "panel_scores": _float_list(source.get("panel_scores"), limit=3),
-                "body_shard_scores": _float_list(source.get("body_shard_scores"), limit=3),
+                "slot_count": slot_count,
+                "slot_panels": observed_slot_panels(source),
+                "panel_scores": _float_list(source.get("panel_scores"), limit=slot_count),
+                "body_shard_scores": _float_list(source.get("body_shard_scores"), limit=slot_count),
                 "slots": slots,
             },
             "assets": asset_records,

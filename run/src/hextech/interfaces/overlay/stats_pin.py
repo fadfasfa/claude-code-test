@@ -13,10 +13,11 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from hextech.interfaces.overlay.display_contract import selection_kind
 from hextech.interfaces.overlay.generation_pin import SelectionKey, selection_key
 from hextech.modules.data.ports import SnapshotViewPort
 from hextech.modules.data.scoped_stats import ScopedStatsCache, ScopedStatsView
-from hextech.modules.game_context.stage_context import StageContextV1, resolve_stage_context
+from hextech.modules.game_context.stage_context import StageContextV1, may_use_stage_stats, resolve_stage_context
 
 
 DEFAULT_STAGE_CONTEXT_WAIT_SECONDS = 2.0
@@ -119,6 +120,7 @@ class SelectionStatsPin:
         self._candidate: tuple[Any, ...] | None = None
         self._last_seq = 0
         self._last_sample = 0.0
+        self._last_player_level: int | None = None
         self._confirmation: dict[str, Any] = {}
         self._input_confirmation: StageConfirmation | None = None
         self._identity: tuple[Any, ...] | None = None
@@ -131,14 +133,16 @@ class SelectionStatsPin:
         self._candidate = None
         self._last_seq = 0
         self._last_sample = 0.0
+        self._last_player_level = None
         self._confirmation = {}
         self._input_confirmation = None
         self._identity = None
 
-    def _begin(self, event: Mapping[str, Any], boundary: float | None) -> SelectionKey | None:
+    def _begin(self, event: Mapping[str, Any], boundary: float | None, use_stage: bool) -> SelectionKey | None:
         key = selection_key(event)
         source = event.get("source") or {}
-        identity = (key, source.get("game_instance_id"), source.get("window_hwnd"), source.get("sidecar_instance_id"))
+        identity = (key, source.get("game_instance_id"), source.get("window_hwnd"),
+                    selection_kind(event), use_stage, source.get("classified_stage"), source.get("sidecar_instance_id"))
         if key is None:
             self.reset()
             return None
@@ -155,8 +159,9 @@ class SelectionStatsPin:
     ) -> StageConfirmation | None:
         """纯内存取证；调用者串行化输入，不等待 snapshot 或 scoped 文件。"""
 
-        key = self._begin(event, confirmation_started_at)
-        if key is None:
+        use_stage = may_use_stage_stats(event, completed_selection_count)
+        key = self._begin(event, confirmation_started_at, use_stage)
+        if key is None or not use_stage:
             return None
         if self._input_confirmation is not None:
             if self._input_confirmation.stage_context.champion_id == str(context.get("champion_id") or ""):
@@ -178,6 +183,10 @@ class SelectionStatsPin:
 
     def _confirmed(self, event: Mapping[str, Any], context: Mapping[str, Any], stage: StageContextV1) -> bool:
         source = event.get("source") or {}
+        classified_stage = source.get("classified_stage")
+        if classified_stage is not None and (stage.stage != classified_stage or stage.resolution_source != "player_level"):
+            self._candidate = None
+            return False
         game = str(source.get("game_instance_id") or "")
         identity_ok = bool(context.get("ok") and not context.get("source_conflict") and game
                            and game == context.get("game_instance_id")
@@ -204,12 +213,14 @@ class SelectionStatsPin:
         candidate = (publisher, game, stage.champion_id, stage.stage)
         if candidate != self._candidate:
             self._candidate, self._last_seq, self._last_sample = candidate, seq, start
+            self._last_player_level = stage.player_level
             return False
         if seq <= self._last_seq or start <= self._last_sample:
             return False
         self._confirmation = {"method": "post_selection_live_samples", "boundary_at": self._boundary,
                               "publisher_instance_id": publisher, "publication_seq": seq,
                               "previous_publication_seq": self._last_seq,
+                              "previous_player_level": self._last_player_level,
                               "sample_started_at": start, "sample_completed_at": end}
         return True
 
@@ -223,7 +234,8 @@ class SelectionStatsPin:
         confirmation_started_at: float | None = None,
         input_confirmation: StageConfirmation | None = None,
     ) -> PinnedStatsScope:
-        key = self._begin(event, confirmation_started_at)
+        use_stage = may_use_stage_stats(event, completed_selection_count)
+        key = self._begin(event, confirmation_started_at, use_stage)
         if key is None:
             self.reset()
             return self._latest
@@ -236,6 +248,14 @@ class SelectionStatsPin:
             context,
             completed_selection_count=completed_selection_count,
         )
+        if not use_stage:
+            self._pinned = PinnedStatsScope(
+                key, generation_id,
+                replace(stage_context, stage=None, status="unknown", reason="nonstandard_selection"),
+                status="unavailable", reason="nonstandard_selection", frozen=True,
+            )
+            self._latest = self._pinned
+            return self._pinned
         source = event.get("source") or {}
         receipt = input_confirmation
         receipt_matches = bool(
@@ -247,6 +267,11 @@ class SelectionStatsPin:
             and context.get("game_instance_id") == receipt.game_instance_id
             and context.get("window_hwnd") == receipt.window_hwnd
             and receipt.stage_context.champion_id == stage_context.champion_id
+            and (source.get("classified_stage") is None or (
+                receipt.stage_context.stage == source["classified_stage"]
+                and receipt.stage_context.resolution_source == "player_level"
+                and receipt.details.get("publisher_instance_id") == context.get("publisher_instance_id")
+            ))
             and receipt.boundary_at == self._boundary
             and self._boundary <= receipt.confirmed_at <= self._boundary + self.wait_seconds
         )

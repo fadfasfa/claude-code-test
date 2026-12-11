@@ -19,7 +19,8 @@ from .selection_capture_persistence import (
     selection_cache_status as selection_cache_status,
 )
 from .sidecar_common import LayoutTransform, apply_transform
-from .sidecar_scene_geometry import resolve_roi_preset
+from .sidecar_scene_geometry import observed_recognition_boxes, resolve_roi_preset
+from hextech.modules.vision.events import FOUR_CARD_LAYOUT_ID, MAX_SLOT_COUNT, event_slot_count, observed_slot_panels
 from hextech.modules.vision.layout import pick_card_panels, BUTTON_SEARCH_REGION
 from hextech.modules.session.selection_diagnostics import selection_cache_root as selection_cache_root
 
@@ -81,7 +82,7 @@ def _slots(event: Mapping[str, Any]) -> list[dict[str, Any]]:
             )
             if key in slot
         }
-        for slot in event.get("slots", [])[:3]
+        for slot in event.get("slots", [])[:event_slot_count(event)]
         if isinstance(slot, Mapping)
     ]
     raw_slots = event.get("_raw_slots")
@@ -98,7 +99,7 @@ def _slots(event: Mapping[str, Any]) -> list[dict[str, Any]]:
 def _event_generations(event: Mapping[str, Any]) -> tuple[int, ...]:
     return tuple(
         int(slot.get("slot_generation"))
-        for slot in event.get("slots", [])[:3]
+        for slot in event.get("slots", [])[:event_slot_count(event)]
         if isinstance(slot, Mapping) and isinstance(slot.get("slot_generation"), int)
         and not isinstance(slot.get("slot_generation"), bool) and int(slot.get("slot_generation")) > 0
     )
@@ -108,7 +109,7 @@ def _trigger_reasons(source: Mapping[str, Any]) -> list[str]:
     reasons: list[str] = []
     scores = source.get("panel_scores") if isinstance(source.get("panel_scores"), (list, tuple)) else []
     if sum(isinstance(score, (int, float)) and not isinstance(score, bool) and score >= .35
-           for score in scores[:3]) >= 2:
+           for score in scores[:MAX_SLOT_COUNT]) >= 2:
         reasons.append("panel_structure")
     if source.get("selection_button_present") is True:
         reasons.append("selection_button")
@@ -134,7 +135,7 @@ def _raw_scene_evidence(event: Mapping[str, Any]) -> dict[str, Any]:
         "scene_state": source.get("scene_state"),
         "scene_kind": source.get("scene_kind"),
         "scene_present": source.get("scene_present"),
-        "panel_scores": [float(score) for score in scores[:3]
+        "panel_scores": [float(score) for score in scores[:MAX_SLOT_COUNT]
                          if isinstance(score, (int, float)) and not isinstance(score, bool)],
         "button_evidence": {
             "present": source.get("selection_button_present"),
@@ -187,10 +188,11 @@ def _metadata(event: Mapping[str, Any]) -> dict[str, Any]:
     timing = event.get("timing") or {}
     fields = ("session_id", "game_instance_id", "selection_epoch", "frame_id", "scene_state",
               "scene_kind", "scene_present", "selection_button_present", "reason", "build_id",
-              "sidecar_instance_id", "layout_id", "capture_size", "button_box",
+              "sidecar_instance_id", "layout_id", "slot_panels", "selection_kind", "capture_size", "button_box",
               "catalog_generation_id", "vision_pool_generation_id", "production_pool_id")
     result = {key: source[key] for key in fields if key in source}
     result["captured_at"] = timing.get("captured_at")
+    result["slot_count"] = event_slot_count(event)
     result["slots"] = _slots(event)
     return result
 
@@ -198,7 +200,7 @@ def _metadata(event: Mapping[str, Any]) -> dict[str, Any]:
 def _suspected(source: Mapping[str, Any]) -> bool:
     # Raw scene evidence is consumed before tracker admission, including conflict/zero epoch.
     scores = source.get("panel_scores") or []
-    structural = sum(isinstance(score, (int, float)) and score >= .35 for score in scores[:3]) >= 2
+    structural = sum(isinstance(score, (int, float)) and score >= .35 for score in scores[:MAX_SLOT_COUNT]) >= 2
     return bool(structural or source.get("selection_button_present") or source.get("scene_present")
                 or source.get("scene_state") in {"candidate", "active"}
                 or source.get("scene_kind") == "body_shard"
@@ -414,8 +416,16 @@ def _selection_crop(frame: Image.Image, source: Mapping[str, Any]):
     transform = LayoutTransform(dx_ratio=float(raw.get("dx_ratio") or 0),
                                 dy_ratio=float(raw.get("dy_ratio") or 0),
                                 scale=float(raw.get("scale") or 1))
-    boxes = [apply_transform(box, frame.size, transform)
-             for box in (*pick_card_panels(frame.size), *preset.name_slots, *preset.slots)]
+    if source.get("layout_id") == FOUR_CARD_LAYOUT_ID:
+        panels = observed_slot_panels(source)
+        if not panels:
+            raise ValueError("observed_card_geometry_missing")
+        icons, names = observed_recognition_boxes(panels, frame.size, preset)
+        boxes = [apply_transform(box, frame.size, LayoutTransform()) for box in panels]
+        boxes.extend((*icons, *names))
+    else:
+        boxes = [apply_transform(box, frame.size, transform)
+                 for box in (*pick_card_panels(frame.size), *preset.name_slots, *preset.slots)]
     boxes.append(apply_transform(BUTTON_SEARCH_REGION, frame.size, LayoutTransform()))
     box = (max(0, min(b[0] for b in boxes)), max(0, min(b[1] for b in boxes)),
            min(frame.width, max(b[2] for b in boxes)), min(frame.height, max(b[3] for b in boxes)))
@@ -430,6 +440,23 @@ def _selection_crop(frame: Image.Image, source: Mapping[str, Any]):
 
 
 def _slot_roi_geometry(frame: Image.Image, source: Mapping[str, Any], selection_box: tuple) -> list[dict]:
+    if source.get("layout_id") == FOUR_CARD_LAYOUT_ID:
+        panels = observed_slot_panels(source)
+        if not panels:
+            raise ValueError("observed_card_geometry_missing")
+        preset = resolve_roi_preset(*frame.size, preset=str(source.get("preset") or "auto"))
+        icons, names = observed_recognition_boxes(panels, frame.size, preset)
+        slots = []
+        for index, (icon, name) in enumerate(zip(icons, names, strict=True)):
+            slot = {"slot": index}
+            for kind, box in (("icon", icon), ("name", name)):
+                valid = (selection_box[0] <= box[0] < box[2] <= selection_box[2]
+                         and selection_box[1] <= box[1] < box[3] <= selection_box[3])
+                slot[kind] = {"box": list(box), "requested_box": list(box), "valid": valid}
+                if not valid:
+                    slot[kind]["reason"] = "slot_roi_outside_capture"
+            slots.append(slot)
+        return slots
     raw = source.get("layout_transform")
     valid_transform = (isinstance(raw, Mapping) and all(key in raw and isinstance(raw[key], (int, float))
         and not isinstance(raw[key], bool) and math.isfinite(raw[key]) for key in ("dx_ratio", "dy_ratio", "scale"))
@@ -539,6 +566,7 @@ class SelectionCaptureBuffer:
         game_id = captured.get("game_instance_id") or captured.get("session_id")
         captured_at = captured.get("captured_at")
         generations = _event_generations(event)
+        slot_count = event_slot_count(event)
         captured_generations = tuple(
             int(slot.get("slot_generation"))
             for slot in captured.get("slots", [])
@@ -558,8 +586,8 @@ class SelectionCaptureBuffer:
                 "matched" if captured_generations == generations else "mismatch"
             )
             rendered_slots = _slots(event)
-            full_ready = len(rendered_slots) == 3 and all(slot.get("state") == "ready" for slot in rendered_slots)
-            if self.first is not None and len(generations) == 3 and generation_matches and full_ready:
+            full_ready = slot_count > 0 and len(rendered_slots) == slot_count and all(slot.get("state") == "ready" for slot in rendered_slots)
+            if self.first is not None and len(generations) == slot_count and generation_matches and full_ready:
                 if self._full_ready_elapsed is None:
                     started_at = self._group_started_at if self._group_started_at is not None else self.first.sampled_at
                     self._full_ready_elapsed = max(0.0, self.clock() - started_at)
@@ -572,7 +600,7 @@ class SelectionCaptureBuffer:
             waits = []
             admitted_hextech = (final.get("scene_state") == "active"
                                 and final.get("scene_kind") in {None, "", "hextech"})
-            for index in range(3):
+            for index in range(slot_count):
                 slot = rendered_slots[index] if index < len(rendered_slots) else {}
                 slot_key = (index, int(slot.get("slot_generation") or 0))
                 if slot.get("state") == "ready" or not admitted_hextech:
@@ -584,7 +612,7 @@ class SelectionCaptureBuffer:
                 waits.append(round(wait * 1000, 3))
             self._slot_waits = {k: v for k, v in self._slot_waits.items()
                                 if k in {(i, int((rendered_slots[i] if i < len(rendered_slots) else {}).get("slot_generation") or 0))
-                                         for i in range(3)}}
+                                         for i in range(slot_count)}}
             final["slot_unconfirmed_elapsed_ms"] = waits
             final["unconfirmed_elapsed_ms"] = max(waits, default=0.0)
             group_start = self._group_started_at if self._group_started_at is not None else now
@@ -599,8 +627,9 @@ class SelectionCaptureBuffer:
             # Close a diagnostic group at a real observed reroll boundary. Later READY snapshots
             # must not overwrite the transition's last frame or retroactively invent an epoch.
             generation_matches = not captured_generations or captured_generations == generations
-            current = self.last if same_frame and len(generations) == 3 and generation_matches else None
-            self.finish({"source": {**source, "reason": "slot_generation_changed"}, "slots": event.get("slots", [])})
+            current = self.last if same_frame and slot_count and len(generations) == slot_count and generation_matches else None
+            self.finish({"source": {**source, "reason": "slot_generation_changed"}, "slot_count": slot_count,
+                         "slots": event.get("slots", [])})
             self.diagnostic_id = uuid4().hex
             self._group_origin = "slot_generation_changed"
             self._group_started_at = self.clock()
@@ -613,7 +642,7 @@ class SelectionCaptureBuffer:
                 if any(slot.get("state") == "ready" for slot in final.get("slots", [])
                        if isinstance(slot, Mapping)):
                     rendered_slots = [slot for slot in final.get("slots", []) if isinstance(slot, Mapping)]
-                    if len(rendered_slots) == 3 and all(slot.get("state") == "ready" for slot in rendered_slots):
+                    if len(rendered_slots) == slot_count and all(slot.get("state") == "ready" for slot in rendered_slots):
                         self._full_ready_elapsed = 0.0
                         final["full_ready_elapsed_ms"] = 0.0
                 self._remember_landmark(current)

@@ -1,6 +1,8 @@
 # Hextech 伴生终端
 
-当前源码为三进程、release v4 重构候选；尚未替换正式安装，也不代表真实游戏验收通过。
+当前源码使用 App、Overlay、Vision 三个进程及 v4 数据快照。桌面底部显示已采用的识别名单项数、名单修订和 ARAMKit 统计补丁，二者可以分别更新。
+
+26.23 的 Maestro 四选一使用画面中测得的卡框定位四个槽。国服卡名、重随区域和统计面板位置仍待真实对局校准。布局不确定时浮层会收起；阶段不确定时保留卡名并隐藏阶段百分比。
 
 隔离候选由包内 `bundle_manifest.json` 的 `runtime_profile=isolated_candidate` 固定使用 EXE 同级 `var`；直接 EXE、BAT 和桌面测试快捷方式使用相同目录。正式包的 `installed` profile 继续使用用户数据目录。冻结包不接受 `HEXTECH_VAR_DIR` 改写路径，配置损坏或目录不可写时明确报错，不回退正式数据目录。
 

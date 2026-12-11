@@ -236,6 +236,7 @@ class DesktopResponsiveMixin:
             self.list_shell.pack_forget()
             self.list_shell.pack(fill=tk.BOTH, expand=True, padx=(layout.px(10), 0), pady=(6, 4))
             self.status_line_label.configure(font=self._ui_font(11), justify="center", height=2)
+            self.data_versions_label.configure(font=self._ui_font(10), wraplength=max(1, end - x - layout.px(20)))
             for row in self._card_rows.values():
                 row["img_label"].configure(image=self._avatar_placeholder_image())
                 row["img_label"]._hextech_avatar_loaded = False
@@ -270,7 +271,7 @@ class DesktopResponsiveMixin:
         toggles = self._feature_toggle_widgets
         for start in range(0, len(toggles), columns):
             feature += max(max(t["label"].winfo_reqheight(), t["dot"].winfo_reqheight()) for t in toggles[start:start+columns]) + layout.px(6)
-        return header + feature + self.status_line_label.winfo_reqheight() + row_height + layout.px(36)
+        return header + feature + self.status_bar.winfo_reqheight() + row_height + layout.px(36)
 
     def _request_avatar(self, row: dict) -> None:
         from .avatar_loading import request_avatar

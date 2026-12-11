@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from hextech.interfaces.overlay.context_gate import ContextRenderGate
+from hextech.interfaces.overlay.display_contract import trusted_slot_layout
 from hextech.interfaces.overlay.host_platform import (
     WDA_NONE,
     _ensure_overlay_capture_exclusion,
@@ -37,6 +38,7 @@ from hextech.interfaces.overlay.host_visibility import (
 from hextech.interfaces.overlay.renderer import build_render_model_from_session, draw_overlay_frame
 from hextech.interfaces.overlay.session_adapter import build_runtime_session
 from hextech.modules.data.overlay_source import SharedOverlayDataSource, source_has_private_stats
+from hextech.modules.vision.events import event_slot_count
 
 
 def render_acceptance_screenshot(
@@ -101,6 +103,10 @@ def render_acceptance_screenshot(
         ready_slots=_snapshot_ready_slot_count(snapshot),
         event_error=str(snapshot.get("error") or ""),
         blocking_modal=bool(event_source.get("blocking_modal")),
+        slot_count=event_slot_count(snapshot),
+        layout_trusted=trusted_slot_layout(
+            snapshot, window_hwnd, (0, 0, max(640, int(width)), max(360, int(height))),
+        ),
     )
     render_options = resolve_overlay_render_options(
         snapshot,
@@ -182,10 +188,13 @@ def render_acceptance_screenshot(
 
     def start_presentation() -> None:
         if should_show:
-            draw_overlay_frame(canvas, model, **render_options)
+            draw_overlay_frame(canvas, model, perf_sink=visibility, **render_options)
             mark_canvas_drawn(
                 visibility,
-                ready_frame=_snapshot_has_complete_ready_slots(snapshot),
+                ready_frame=_snapshot_has_complete_ready_slots(snapshot)
+                    and visibility["display_layout"]["stat_slots_drawn"] == list(range(event_slot_count(snapshot))),
+                event=snapshot,
+                model=model,
             )
             ensure_overlay_presentation(root, canvas, config, visibility)
             poll_presentation()
@@ -230,6 +239,8 @@ def render_acceptance_screenshot(
         "height": image.height,
         "generation_id": str(snapshot_status.get("generation_id") or ""),
         "status_counts": status_counts,
+        "slot_count": event_slot_count(snapshot),
+        "display_layout": dict(visibility.get("display_layout") or {}),
         "context_champion_id": str(context.get("champion_id") or ""),
         "display_mode": resolved_display_mode,
         "context_gate_state": gate_decision.state,

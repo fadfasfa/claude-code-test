@@ -34,7 +34,7 @@ from typing import Any, Callable, Mapping, Sequence
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageGrab
 
-from hextech.modules.vision.events import OVERLAY_EVENT_FILE, build_overlay_event
+from hextech.modules.vision.events import OVERLAY_EVENT_FILE, SLOT_COUNT, build_overlay_event
 from hextech.modules.recommendation.hints import normalize_augment_id
 from hextech.infrastructure.vision import template_runtime as _template_runtime_module
 from hextech.modules.vision.layout import (
@@ -65,7 +65,6 @@ except ImportError:  # pragma: no cover - Windows 之外只允许离线测试纯
     win32gui = None
 
 
-SLOT_COUNT = 3
 TEMPLATE_RUNTIME_CACHE_SCHEMA_VERSION = _template_runtime_module.TEMPLATE_RUNTIME_CACHE_SCHEMA_VERSION
 TEMPLATE_RUNTIME_CACHE_MATRIX_DTYPE = _template_runtime_module.TEMPLATE_RUNTIME_CACHE_MATRIX_DTYPE
 TEMPLATE_RUNTIME_CACHE_V1_FILE = _template_runtime_module.TEMPLATE_RUNTIME_CACHE_V1_FILE

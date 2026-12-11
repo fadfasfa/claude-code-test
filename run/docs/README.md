@@ -1,6 +1,6 @@
 # Hextech 文档索引
 
-当前源码为三进程/release v4重构候选，尚未正式部署。现行架构以[system-design.md](system-design.md)、[data-layout.md](data-layout.md)与[overlay-runtime.md](overlay-runtime.md)顶部v4合同为准。
+现行架构采用三进程和 v4 数据快照，见[系统设计](system-design.md)、[数据布局](data-layout.md)及[Overlay 运行手册](overlay-runtime.md)。
 
 - [system-design.md](system-design.md)：App/Overlay/Vision、官方身份与引用型发布。
 - [data-layout.md](data-layout.md)：只读资源、v4单元引用及历史资产保护。

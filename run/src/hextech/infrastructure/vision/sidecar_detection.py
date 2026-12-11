@@ -12,7 +12,6 @@ from hextech.infrastructure.vision.sidecar_common import (
     Image,
     Mapping,
     Path,
-    SLOT_COUNT,
     Sequence,
     TemplateEntry,
     apply_transform,
@@ -33,14 +32,18 @@ from hextech.infrastructure.vision.sidecar_fingerprints import (
     _name_text_mask,
 )
 from hextech.infrastructure.vision.sidecar_batch import _detect_slots
-from hextech.infrastructure.vision.sidecar_scene_geometry import _selection_button_source_fields, resolve_roi_preset
+from hextech.infrastructure.vision.sidecar_scene_geometry import (
+    _selection_button_source_fields,
+    observed_recognition_boxes,
+    resolve_roi_preset,
+)
 from hextech.infrastructure.vision.capture_geometry import capture_regions_valid, required_capture_bounds
 from hextech.infrastructure.vision.held_scene import CaptureBinding, HeldSceneEvidence
 from hextech.infrastructure.vision.slot_evidence import slot_evidence_fingerprint
 
 def _slots_have_body_shard_keywords(slots: Sequence[Mapping[str, Any]]) -> bool:
     matched = 0
-    for slot in list(slots)[:SLOT_COUNT]:
+    for slot in slots:
         text = " ".join(
             str(slot.get(key) or "").lower()
             for key in ("augment_id", "name", "summary", "diagnostic")
@@ -54,7 +57,7 @@ def _slots_have_body_shard_keywords(slots: Sequence[Mapping[str, Any]]) -> bool:
                 )
         if any(keyword in text for keyword in BODY_SHARD_KEYWORDS):
             matched += 1
-    return matched == SLOT_COUNT
+    return bool(slots) and matched == len(slots)
 
 
 def _relative_crop_array(image: Image.Image, region: tuple[float, float, float, float]) -> np.ndarray:
@@ -111,6 +114,7 @@ def detect_overlay_choices(
     held_scene: HeldSceneEvidence | None = None,
     capture_binding: CaptureBinding | None = None,
     on_scene: Any | None = None,
+    admit_before_ocr: bool = False,
 ) -> dict[str, Any]:
     """执行单帧 V2 观察；跨帧生命周期由 ``SelectionTracker`` 负责。"""
 
@@ -125,6 +129,10 @@ def detect_overlay_choices(
     scene_started_at = time.perf_counter()
     scene = detect_selection_scene(image, layout_id=preset.name)
     scene_ms = (time.perf_counter() - scene_started_at) * 1000.0
+    if scene.reason == "selection_layout_unverified":
+        event = _build_loop_inactive_event("selection_layout_unverified")
+        event["_raw_slots"] = []
+        return event
     transform_payload = {
         "dx_ratio": round(scene.transform.dx_ratio, 6),
         "dy_ratio": round(scene.transform.dy_ratio, 6),
@@ -170,8 +178,12 @@ def detect_overlay_choices(
 
     transform = held_scene.transform if holding and held_scene is not None else scene.transform
     transform_payload = {"dx_ratio": transform.dx_ratio, "dy_ratio": transform.dy_ratio, "scale": transform.scale}
-    slot_boxes = tuple(apply_transform(box, image.size, transform) for box in preset.slots)
-    name_boxes = tuple(apply_transform(box, image.size, transform) for box in preset.name_slots)
+    if scene.slot_panels:
+        slot_boxes, name_boxes = observed_recognition_boxes(scene.slot_panels, image.size, preset)
+    else:
+        slot_boxes = tuple(apply_transform(box, image.size, transform) for box in preset.slots)
+        name_boxes = tuple(apply_transform(box, image.size, transform) for box in preset.name_slots)
+    slot_count = len(slot_boxes)
     if not capture_regions_valid(frame, (*slot_boxes, *name_boxes)):
         event = _build_loop_inactive_event("capture_roi_invalid")
         event["_raw_slots"] = []
@@ -181,6 +193,7 @@ def detect_overlay_choices(
     name_masks = [_name_text_mask(crop) for crop in name_crops]
     name_mask_ms = (time.perf_counter() - name_mask_started_at) * 1000.0
     body_shard_scores = _body_shard_name_scores(name_crops, name_masks=name_masks)
+    body_shard_present = _body_shard_scene_present(body_shard_scores)
     name_residue = [
         _name_crop_has_residue(crop, name_mask=name_masks[index])
         for index, crop in enumerate(name_crops)
@@ -192,7 +205,8 @@ def detect_overlay_choices(
         "calibration": "layout_v2",
         "scene_present": not holding,
         "scene_state": "absent" if holding else "candidate",
-        "scene_kind": "body_shard" if _body_shard_scene_present(body_shard_scores) else "hextech",
+        "scene_kind": "body_shard" if body_shard_present else "hextech",
+        "selection_kind": "body_shard" if body_shard_present else "unknown",
         "scene_score": scene.score,
         "layout_id": scene.layout_id,
         "layout_transform": transform_payload,
@@ -201,6 +215,8 @@ def detect_overlay_choices(
         "card_residue": bool(scene.card_residue or any(name_residue)),
         "body_shard_scores": list(body_shard_scores),
     }
+    if scene.slot_panels:
+        common_source["slot_panels"] = [list(box) for box in scene.slot_panels]
     blocking_modal = _blocking_modal_present(image)
     if holding:
         common_source["scene_reject_reason"] = scene.reason or "selection_scene_not_detected"
@@ -211,8 +227,9 @@ def detect_overlay_choices(
             event["_raw_slots"] = []
             return event
 
-    if _body_shard_scene_present(body_shard_scores):
-        event = build_overlay_event([], source_tag="vision-sidecar", selection_type="body_shard", active=False)
+    if body_shard_present:
+        event = build_overlay_event([], source_tag="vision-sidecar", selection_type="body_shard", active=False,
+                                    slot_count=slot_count)
         event["source"].update(
             {
                 **common_source,
@@ -236,23 +253,27 @@ def detect_overlay_choices(
         event["_raw_slots"] = []
         return event
 
-    eligible = tuple(bool(held_scene.eligible_slots[i] and name_residue[i]) for i in range(SLOT_COUNT)) if holding else None
+    eligible = tuple(bool(held_scene.eligible_slots[i] and name_residue[i]) for i in range(slot_count)) if holding else None
     batch_options = {"eligible_slots": eligible} if eligible is not None else {}
     # 模板排序前先提交当前帧OCR，完成结果仍由同一个Tracker验证绑定和独立帧。
-    fingerprints = [slot_evidence_fingerprint(name_crops[i], image.crop(slot_boxes[i])) for i in range(SLOT_COUNT)]
-    early_slots = [{"slot": i, "evidence_fingerprint": fingerprints[i]} for i in range(SLOT_COUNT)]
+    fingerprints = [slot_evidence_fingerprint(name_crops[i], image.crop(slot_boxes[i])) for i in range(slot_count)]
+    early_slots = [{"slot": i, "evidence_fingerprint": fingerprints[i]} for i in range(slot_count)]
     ocr_submit_ms = 0.0
-    if not blocking_modal and ocr_shadow is not None:
-        ocr_started_at = time.perf_counter()
-        ocr_shadow.observe(name_crops, early_slots, **batch_options)
-        ocr_submit_ms = (time.perf_counter()-ocr_started_at)*1000
+    light = None
     if on_scene is not None:
-        light = build_overlay_event([], source_tag="vision-sidecar", selection_type="hextech", active=False)
+        light = build_overlay_event([], source_tag="vision-sidecar", selection_type="hextech", active=False,
+                                    slot_count=slot_count)
         light["source"].update(common_source, reason="blocking_modal_present" if blocking_modal else "slots_detecting",
             blocking_modal=blocking_modal, **_selection_button_source_fields(present=scene.button_box is not None,
             window_active=bool(scene.present and not blocking_modal), button_box=scene.button_box,
             blue_ratio=scene.button_blue_ratio))
         light["_raw_slots"] = early_slots
+    ocr_allowed = light is None or not admit_before_ocr or on_scene(light) is not False
+    if ocr_allowed and not blocking_modal and ocr_shadow is not None:
+        ocr_started_at = time.perf_counter()
+        ocr_shadow.observe(name_crops, early_slots, **batch_options)
+        ocr_submit_ms = (time.perf_counter()-ocr_started_at)*1000
+    if light is not None and not admit_before_ocr:
         on_scene(light)
     slots, matching_timing = _detect_slots(
         image,
@@ -275,7 +296,8 @@ def detect_overlay_choices(
     common_source["matching_timing"] = matching_timing
     common_source["compute_profile"] = "float32_batched"
     if _slots_have_body_shard_keywords(slots):
-        event = build_overlay_event([], source_tag="vision-sidecar", selection_type="body_shard", active=False)
+        event = build_overlay_event([], source_tag="vision-sidecar", selection_type="body_shard", active=False,
+                                    slot_count=slot_count)
         event["source"].update(
             {
                 **common_source,
@@ -288,6 +310,7 @@ def detect_overlay_choices(
                 "poll_mode": "high",
                 "reason": "body_shard_only",
                 "scene_kind": "body_shard",
+                "selection_kind": "body_shard",
                 "body_shard_latched": True,
                 **_selection_button_source_fields(
                     present=True,
@@ -324,6 +347,7 @@ def detect_overlay_choices(
         source_tag="vision-sidecar",
         selection_type="hextech",
         active=active,
+        slot_count=slot_count,
     )
     event["source"].update(
         {
@@ -333,7 +357,7 @@ def detect_overlay_choices(
             "ready_slots": ready_slots,
             "content_ready": content_ready,
             "stable_frames": 0,
-            "slot_states": [str(slot.get("state") or "") for slot in slots[:SLOT_COUNT]],
+            "slot_states": [str(slot.get("state") or "") for slot in slots],
             "blocking_modal": blocking_modal,
             "unstable_reason": unstable_reason,
             "poll_mode": "high",

@@ -54,8 +54,16 @@ def verify_real_session_evidence(path: Path, *, expected_generation_id: str) -> 
     if float(window.get("dpi_scale") or 0) <= 0:
         raise AcceptanceFailure("真实游戏窗口 DPI 证据无效")
     vision = sections["vision"]
-    if int(vision.get("epoch") or 0) <= 0 or len(vision.get("slots") or []) != 3:
-        raise AcceptanceFailure("真实 Vision epoch 或三槽证据不完整")
+    count = vision.get("slot_count", 3)
+    slots = vision.get("slots")
+    if (int(vision.get("epoch") or 0) <= 0 or type(count) is not int or count not in (3, 4)
+        or not isinstance(slots, list) or len(slots) != count):
+        raise AcceptanceFailure("真实 Vision epoch 或槽位证据不完整")
+    if count == 4 and any(
+        not isinstance(slot, Mapping) or slot.get("index") != index or slot.get("state") != "ready"
+        for index, slot in enumerate(slots)
+    ):
+        raise AcceptanceFailure("真实 Vision 四槽未全部确认")
     final_state = sections["final_state"]
     if str(sections["recommendation"].get("generation_id") or "") != generation_id:
         raise AcceptanceFailure("真实推荐 generation 不一致")
@@ -66,6 +74,8 @@ def verify_real_session_evidence(path: Path, *, expected_generation_id: str) -> 
     if not final_state.get("should_show") or final_state.get("presentation_mode") != "content":
         raise AcceptanceFailure("真实 Overlay 最终未进入可见内容态")
     schema_version = int(payload.get("schema_version") or 1)
+    if count == 4 and schema_version < 2:
+        raise AcceptanceFailure("真实 Overlay 四槽缺少 render 证据")
     selection_revision = 0
     render_signature = ""
     if schema_version >= 2:
@@ -82,8 +92,12 @@ def verify_real_session_evidence(path: Path, *, expected_generation_id: str) -> 
         if selection_revision <= 0 or int(render.get("selection_revision") or 0) != selection_revision:
             raise AcceptanceFailure("真实渲染 revision 不一致")
         rows = render.get("rows")
-        if not isinstance(rows, list) or len(rows) != 3:
-            raise AcceptanceFailure("真实 Overlay v2 缺少三槽 render rows")
+        if not isinstance(rows, list) or len(rows) != count:
+            raise AcceptanceFailure("真实 Overlay v2 缺少完整槽位 render rows")
+        if count == 4 and any(not isinstance(row, Mapping) or row.get("slot") != index for index, row in enumerate(rows)):
+            raise AcceptanceFailure("真实 Overlay 四槽 render rows 编号无效")
+        if count == 4 and render.get("drawn_stat_slots") != list(range(count)):
+            raise AcceptanceFailure("真实 Overlay 四槽绘制证据不完整")
         render_signature = str(payload.get("render_signature") or "")
         if not render_signature or str(render.get("render_signature") or "") != render_signature:
             raise AcceptanceFailure("真实 Overlay render signature 不一致")
@@ -112,6 +126,7 @@ def verify_real_session_evidence(path: Path, *, expected_generation_id: str) -> 
         "generation_id": generation_id,
         "session_id": session_id,
         "vision_epoch": int(vision["epoch"]),
+        "slot_count": count,
         "selection_revision": selection_revision,
         "render_signature": render_signature,
         "screenshot": str(screenshot),

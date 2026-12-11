@@ -13,6 +13,7 @@ from hextech.infrastructure.vision.sidecar_common import (
 )
 from hextech.infrastructure.vision.sidecar_scene_geometry import resolve_roi_preset
 from hextech.modules.vision.layout import (
+    CARD_OUTLINE_SCAN_REGION,
     BUTTON_CENTER_X_TOLERANCE,
     BUTTON_CENTER_Y_TOLERANCE,
     BUTTON_SEARCH_REGION,
@@ -83,6 +84,7 @@ def required_capture_bounds(
         _relative_box(box, size)
         for box in (
             BUTTON_SEARCH_REGION,
+            CARD_OUTLINE_SCAN_REGION,
             BLOCKING_MODAL_PANEL_REGION,
             BLOCKING_MODAL_BUTTON_REGION,
         )

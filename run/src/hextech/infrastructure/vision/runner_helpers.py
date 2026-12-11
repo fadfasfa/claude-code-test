@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Mapping, cast
 
 from hextech.modules.data.ports.paths import get_var_dir
+from hextech.modules.vision.events import event_slot_count
 from hextech.infrastructure.vision.state import SelectionTracker
 from hextech.infrastructure.vision.held_scene import CaptureBinding, HeldSceneEvidence
 from hextech.infrastructure.vision.scene_recovery import (
@@ -91,7 +92,7 @@ def roi_dump_signature(event: Mapping[str, Any]) -> tuple[str, ...]:
     source = mutable_string_key_mapping(event.get("source"))
     raw_slots = event.get("_raw_slots")
     top_ids = []
-    for slot in (raw_slots if isinstance(raw_slots, list) else [])[:3]:
+    for slot in (raw_slots if isinstance(raw_slots, list) else [])[:event_slot_count(event)]:
         candidates = slot.get("top_candidates") if isinstance(slot, Mapping) else None
         top = candidates[0] if isinstance(candidates, list) and candidates and isinstance(candidates[0], Mapping) else {}
         top_ids.append(str(top.get("augment_id") or top.get("name") or ""))

@@ -28,6 +28,10 @@ def test_native_responsive_controls(request, monkeypatch):
     ui.root.deiconify()
     ui.root.update()
     ui._ensure_card_state()
+    ui._roster_summary = (239, "abcd1234" + "0" * 56)
+    ui._ranking_patch = "16.22"
+    ui._render_status_line()
+    assert ui.data_versions_label.cget("text") == "名单 239 项 · abcd1234　统计 16.22"
     rows = [{"id": str(i), "name": "荣耀行刑官德莱文测试超长名字", "tier": "T1",
              "win": 1.0, "pick": .999, "selection_role": "self"} for i in range(12)]
     try:
@@ -48,7 +52,8 @@ def test_native_responsive_controls(request, monkeypatch):
             assert ui._card_rows["0"]["card"] is identity and ui.game_overlay_var.get() == enabled
             assert {int(t["frame"].grid_info()["row"]) for t in ui._feature_toggle_widgets} == {
                 "normal": {0}, "narrow": {0}, "minimum": {0, 1}}[mode]
-            widgets = [ui.title_bar, ui.exit_button, ui.refresh_button, ui.diagnostics_button, ui.status_line_label]
+            widgets = [ui.title_bar, ui.exit_button, ui.refresh_button, ui.diagnostics_button,
+                       ui.status_line_label, ui.data_versions_label]
             widgets += [t["label"] for t in ui._feature_toggle_widgets]
             row = ui._card_rows["0"]
             widgets += [row[k] for k in ("img_label", "name_label", "tier_badge", "win_label", "pick_label", "selected_badge")]
@@ -59,6 +64,14 @@ def test_native_responsive_controls(request, monkeypatch):
                 if isinstance(widget, (tk.Label, tk.Button)) and widget.cget("text"):
                     f = Font(root=ui.root, font=widget.cget("font"))
                     assert abs(f.actual("size")) > 0
+                    if widget is ui.data_versions_label:
+                        # Tk's wraplength soft-wraps the label without modifying cget("text").
+                        assert 0 < int(widget.cget("wraplength")) <= ui.root.winfo_width()
+                        assert widget.winfo_reqwidth() <= widget.winfo_width()
+                        assert widget.winfo_reqheight() <= widget.winfo_height()
+                        bottom = widget.winfo_rooty() - ui.root.winfo_rooty() + widget.winfo_height()
+                        assert bottom <= ui.root.winfo_height()
+                        continue
                     assert all(f.measure(line) <= widget.winfo_width() for line in widget.cget("text").splitlines()), (mode,dpi,widget.cget("text"),widget.winfo_width())
             ui._status_channels["service"].update(text="这是一段必须按实际字体测量并换成两行的状态信息"*3, color="#F38BA8")
             ui._render_status_line()

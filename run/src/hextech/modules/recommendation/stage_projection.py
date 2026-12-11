@@ -132,12 +132,12 @@ def apply_scoped_stage_stats(
         if str(row.get("state") or "") != "ready" or str(row.get("status_code") or "") == "PRIVACY_OFF":
             projected.append(row)
             continue
-        if scope_status == "preparing" or scope_reason == "stage_unconfirmed":
-            unconfirmed = scope_reason == "stage_unconfirmed"
+        unconfirmed = scope_reason in {"stage_unconfirmed", "nonstandard_selection"}
+        if scope_status == "preparing" or unconfirmed:
             row.update(
                 {
                     "data_status": "unavailable",
-                    "data_reason": "stage_unconfirmed" if unconfirmed else "stats_preparing",
+                    "data_reason": scope_reason if unconfirmed else "stats_preparing",
                     "status_code": "STAGE_UNCONFIRMED" if unconfirmed else "STATS_PREPARING",
                     "stats": {},
                     "stats_source": "",

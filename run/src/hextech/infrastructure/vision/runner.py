@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from hextech.modules.data.ports.paths import get_var_dir
-from hextech.modules.vision.events import write_overlay_event
+from hextech.modules.vision.events import event_slot_count, write_overlay_event
 from hextech.infrastructure.vision.data_source import CatalogVisionDataSource, VISION_TARGET_CATALOG_ENV
 from hextech.modules.vision import instance_lock as _instance_lock
 from hextech.infrastructure.vision.state import SelectionTracker
@@ -467,7 +467,7 @@ def _run_loop_impl(
             and (
                 source.get("scoreboard_key_down")
                 or source.get("scene_state") in {"active", "candidate"}
-                or int(source.get("ready_slots") or 0) < vision_sidecar.SLOT_COUNT
+                or int(source.get("ready_slots") or 0) < event_slot_count(event_payload)
             )
         )
         if should_dump and roi_diagnostic_writer is not None:
@@ -703,13 +703,6 @@ def _run_loop_impl(
                                                   vision_sidecar._cursor_over_card_slots)
             if hold_request is None:
                 held_scene = None
-            ocr_shadow.set_production_context(
-                session_id=game_session_id,
-                selection_epoch=capture_binding.selection_epoch,
-                slot_generations=[max(1, track.slot_generation) for track in tracker.slots],
-                captured_frame_id=frame_id,
-                captured_at=captured_at,
-            )
             raw_event, event, left_mouse_was_down = process_captured_frame(
                 frame, template_index, sidecar=vision_sidecar, tracker=tracker, ocr=ocr_shadow,
                 binding=capture_binding, frame_id=frame_id, capture_started_at=capture_started_at,

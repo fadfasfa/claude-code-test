@@ -15,15 +15,17 @@ from copy import copy, deepcopy
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from hextech.interfaces.overlay.display_contract import DisplaySelectionGate, fragment_selection, ordinary_selection
+from hextech.interfaces.overlay.display_contract import DisplaySelectionGate, fragment_selection, ordinary_selection, selection_kind
 from hextech.interfaces.overlay.generation_pin import SelectionGenerationPin, first_selection_started
 from hextech.interfaces.overlay.host_render_state import HostGenerationHintCache, _detecting_stat
 from hextech.interfaces.overlay.host_stage_stats import OverlayStageRuntime
 from hextech.interfaces.overlay.renderer import build_render_model_from_session
 from hextech.interfaces.overlay.session_adapter import build_runtime_session
-from hextech.interfaces.overlay.stats_pin import SelectionStatsPin
+from hextech.interfaces.overlay.stats_pin import SelectionStatsPin, StageConfirmation
 from hextech.modules.data.overlay_source import source_has_private_stats
+from hextech.modules.game_context.stage_context import may_use_stage_stats
 from hextech.modules.recommendation.display_summary import DisplaySummaryCache
+from hextech.modules.vision.events import event_slot_count, observed_slot_panels
 from hextech.interfaces.overlay.text_metrics import prepare_synergy_display_summaries
 
 
@@ -47,6 +49,7 @@ def preparation_key(
 ) -> tuple[Any, ...]:
     source = event.get("source") if isinstance(event.get("source"), Mapping) else {}
     slots = event.get("slots") if isinstance(event.get("slots"), list) else []
+    slot_count = event_slot_count(event)
     return (
         str(source.get("session_id") or ""), str(source.get("game_instance_id") or ""),
         str(source.get("window_hwnd") or ""), str(context.get("champion_id") or ""),
@@ -58,9 +61,12 @@ def preparation_key(
                str(slot.get("augment_id") or ""), str(slot.get("name") or ""),
                slot.get("diagnostic") == "evidence_starved", str(slot.get("tier") or ""),
                str(slot.get("visual_variant_id") or ""))
-              for slot in slots[:3] if isinstance(slot, Mapping)),
+              for slot in slots[:slot_count] if isinstance(slot, Mapping)),
         first_selection_started(event),
         context.get("_stage_wait_revision"),
+        slot_count,
+        observed_slot_panels(source) if slot_count == 4 else (),
+        selection_kind(event),
         (int(viewport_size[0]), int(viewport_size[1])),
         "expanded" if str(display_mode) == "expanded" else "compact",
         str(source.get("sidecar_instance_id") or ""),
@@ -110,6 +116,7 @@ class OverlayDataPreparation:
         self._hints = HostGenerationHintCache(initial_hints)
         self._scope = SelectionStatsPin()
         self._input_scope = SelectionStatsPin()
+        self._unclassified_input_scope = SelectionStatsPin()
         self._display_gate = DisplaySelectionGate()
         self._scope_identity: tuple[str, str] | None = None
         self._game_identity: tuple[Any, ...] | None = None
@@ -152,6 +159,23 @@ class OverlayDataPreparation:
                 if first_selection_started(event) and stage_key != self._observed_stage_key:
                     self._observed_stage_key, self._observed_stage_at = stage_key, time.time()
 
+    def observe_unclassified_stage(
+        self, event: Mapping[str, Any], context: Mapping[str, Any],
+    ) -> StageConfirmation | None:
+        if selection_kind(event) != "unknown" or not ordinary_selection(event) or not context.get("ok"):
+            return None
+        source = event["source"]
+        stage_key = ((str(source.get("session_id") or ""), str(source.get("game_instance_id") or "")),
+                     source.get("selection_epoch"), source.get("sidecar_instance_id"))
+        with self._condition:
+            if stage_key != self._observed_stage_key:
+                return None
+            # 只保留限时同局等级取证。未知轮不能使用这个凭据投影统计。
+            provisional = {**event, "source": {**source, "selection_kind": "regular_augment"}}
+            return self._unclassified_input_scope.observe(
+                provisional, context, completed_selection_count=None, confirmation_started_at=self._observed_stage_at,
+            )
+
     def request_idle_refresh(self, *, now: float | None = None) -> bool:
         """无对局请求时最多每秒提交一次元数据预热，不在 GUI 线程读取快照。"""
         stamp = time.monotonic() if now is None else now
@@ -172,6 +196,7 @@ class OverlayDataPreparation:
         viewport_size: tuple[int, int] = (1920, 1080),
         display_mode: str = "compact",
         input_timing: Mapping[str, float] | None = None,
+        classified_confirmation: StageConfirmation | None = None,
     ) -> tuple[Any, ...] | None:
         # 在 GUI 请求入口只记录截止位，不读数据；不能让慢 open/合并队列漏掉首场景。
         raw_source = event.get("source") if isinstance(event.get("source"), Mapping) else {}
@@ -186,8 +211,9 @@ class OverlayDataPreparation:
         if fragment_selection(event) or not str(source.get("session_id") or ""):
             self.invalidate()
             return None
+        use_stage_stats = may_use_stage_stats(event, completed)
         stage_identity = (requested_game, source.get("selection_epoch"), source.get("sidecar_instance_id"),
-                          context.get("champion_id"))
+                          context.get("champion_id"), use_stage_stats)
         with self._condition:
             if stage_identity != self._stage_identity:
                 self._stage_identity = stage_identity
@@ -195,13 +221,13 @@ class OverlayDataPreparation:
                                           else time.time())
                 self._frozen_stage_identity = None
                 self._input_scope.reset()
-            confirmation = self._input_scope.observe(
+            confirmation = classified_confirmation or (self._input_scope.observe(
                 event, context, completed_selection_count=completed,
                 confirmation_started_at=self._stage_started_at,
-            ) if ordinary_selection(event) else None
+            ) if ordinary_selection(event) and use_stage_stats else None)
             context = {**context, "_stage_confirmation_started_at": self._stage_started_at,
                        "_stage_input_confirmation": confirmation,
-                       "_stage_wait_revision": None if confirmation is not None or
+                       "_stage_wait_revision": None if not use_stage_stats or confirmation is not None or
                        self._frozen_stage_identity == stage_identity else
                        (context.get("publisher_instance_id"), context.get("publication_seq"))}
         key = preparation_key(
@@ -450,22 +476,31 @@ class OverlayDataPreparation:
                     "publisher_instance_id", "publication_seq", "sample_started_at", "sample_completed_at")},
             ))
 
-        preliminary = prepare_synergy_display_summaries(
-            build_render_model_from_session(state, hint_cache=hints),
-            viewport_size=viewport_size,
-            display_mode=display_mode,
-            cache=self._display_summaries,
-        )
+        slot_count = event_slot_count(event)
+        event_source = event.get("source") if isinstance(event.get("source"), Mapping) else {}
+        slot_panels = observed_slot_panels(event_source) if slot_count == 4 else ()
         # 已有联动不等待 scoped stats 的本地校验；统计在未确认前不得假装 READY。
-        preliminary["stats"] = [
-            {**_detecting_stat(index), "status_code": "STATS_PREPARING", "status_text": "统计准备中", "stats_text": "统计准备中"}
-            if index < len(event.get("slots", [])) and event["slots"][index].get("state") == "ready"
-            else _detecting_stat(index, str(event["slots"][index].get("diagnostic") or "")
-                                 if index < len(event.get("slots", [])) else "")
-            for index in range(3)
-        ]
         previous = self.poll(key)
-        if previous is None or previous.phase != "ready":
+        if may_use_stage_stats(event, completed) and (previous is None or previous.phase != "ready"):
+            preliminary = prepare_synergy_display_summaries(
+                build_render_model_from_session(state, hint_cache=hints),
+                viewport_size=viewport_size,
+                display_mode=display_mode,
+                cache=self._display_summaries,
+                slot_panels=slot_panels,
+            )
+            raw_slots = event.get("slots") or []
+            preliminary["stats"] = [
+                {**_detecting_stat(index), "state": "missing_stats",
+                 "name": str(row.get("name") or raw_slots[index].get("name") or ""),
+                 "tier": str(row.get("tier") or raw_slots[index].get("tier") or ""),
+                 "hint_id": str(row.get("hint_id") or ""),
+                 "synergy_status": row.get("synergy_status", "SOURCE_UNAVAILABLE"),
+                 "status_code": "STATS_PREPARING", "status_text": "统计准备中", "stats_text": "统计准备中"}
+                if index < len(raw_slots) and raw_slots[index].get("state") == "ready"
+                else _detecting_stat(index, str(raw_slots[index].get("diagnostic") or "") if index < len(raw_slots) else "")
+                for index, row in enumerate(preliminary["stats"])
+            ]
             publish(preliminary, state, {}, ("preparing",), "hints_ready")
         scope_identity = (str(key[0]), str(context.get("champion_id") or ""))
         local_scope = copy(self._scope)
@@ -488,6 +523,7 @@ class OverlayDataPreparation:
             viewport_size=viewport_size,
             display_mode=display_mode,
             cache=self._display_summaries,
+            slot_panels=slot_panels,
         )
         publish(model, projected, scope_status, scope.semantic_key(), "ready")
 

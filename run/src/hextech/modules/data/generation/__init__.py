@@ -303,6 +303,8 @@ class DataSnapshotView:
 
     def get_champions(self):
         return self._payloads.champions()
+    def ranking_patch(self):
+        return self._payloads.ranking_patch()
     def get_champion(self, value):
         return self._payloads.champion(value)
     def get_champion_detail(self, value):
@@ -343,8 +345,36 @@ class DataSnapshotClient:
         # moving head is deliberately not part of the statistics query cache.
         self._query_cache = OrderedDict()
         self._query_lock = threading.RLock()
+        self._roster_cache_key = None
+        self._roster_summary = None
     def _pointer(self):
         return read_head(self.root)
+
+    def recognition_roster_summary(self) -> tuple[int, str] | None:
+        """Read the independently published recognition roster on the desktop background thread."""
+        from hextech.modules.data.catalog.versioned import load_runtime_catalog_from_pointer
+
+        try:
+            head = self._pointer()
+        except (ValueError, OSError):
+            return None
+        pointers = [head[role] for role in ("recognition_catalog", "previous_recognition_catalog")]
+        key = tuple((p.get("catalog_generation_id"), p.get("manifest_sha256"), p.get("content_sha256")) for p in pointers)
+        with self._query_lock:
+            if key == self._roster_cache_key:
+                return self._roster_summary
+            for pointer in pointers:
+                catalog = load_runtime_catalog_from_pointer(pointer, runtime_root=self.root.parent)
+                if catalog is None or pointer.get("content_sha256") != catalog.content_sha256:
+                    continue
+                descriptor = next((f for f in catalog.manifest.files if f.role == "augment_identities"), None)
+                if descriptor is None:
+                    continue
+                # Catalog validation already checks the identity count and hashes the exact file.
+                summary = (descriptor.record_count, descriptor.sha256)
+                self._roster_cache_key, self._roster_summary = key, summary
+                return summary
+            return None
     def _load_generation(self, generation_id):
         from hextech.contracts.data_validation import require_identifier
         require_identifier(generation_id, field_name="generation_id")

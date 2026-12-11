@@ -22,6 +22,11 @@ ALL_THREE_CORRECT_TARGET_MS = 900.0
 _TIME_TOLERANCE_SECONDS = 0.000_001
 
 
+def _slot_count(record: Mapping[str, Any], *, default: int = 3) -> int:
+    value = record.get("slot_count", default)
+    return value if type(value) is int and value in (3, 4) else 0
+
+
 def _integer(value: object, default: int = 0) -> int:
     try:
         return int(value)  # type: ignore[arg-type]
@@ -86,6 +91,10 @@ def _empty_report(
             "target_p95_ms": ALL_THREE_CORRECT_TARGET_MS,
             "passed": False,
         },
+        "all_four_correct": {
+            "count": 0, "expected_state_count": 0, "samples_ms": [], "states": [], "p95_ms": None,
+            "target_p95_ms": ALL_THREE_CORRECT_TARGET_MS, "passed": False,
+        },
         "unconfirmed_timeouts": {"count": 0, "records": []},
         "gates": {
             "identity_and_provenance": False,
@@ -94,6 +103,7 @@ def _empty_report(
             "zero_false_ready": False,
             "all_truth_spans_confirmed": False,
             "all_three_correct_latency": False,
+            "all_slots_correct_latency": False,
         },
         "passed": False,
         "whole_real_game_go": False,
@@ -153,16 +163,17 @@ def _slot_at(record: Mapping[str, Any], slot_index: int) -> Mapping[str, Any]:
 
 def _has_exact_slot_set(record: Mapping[str, Any]) -> bool:
     slots = record.get("slots")
-    if not isinstance(slots, list):
+    count = _slot_count(record)
+    if not count or not isinstance(slots, list) or len(slots) != count:
         return False
     indexes = [_integer(item.get("slot"), -1) for item in slots if isinstance(item, Mapping)]
-    return len(indexes) == 3 and sorted(indexes) == [0, 1, 2]
+    return sorted(indexes) == list(range(count))
 
 
 def _timeline_captured_frame_id(record: Mapping[str, Any]) -> int:
     top_level = _integer(record.get("captured_frame_id"))
     nested: set[int] = set()
-    for slot_index in range(3):
+    for slot_index in range(_slot_count(record)):
         ocr = _slot_at(record, slot_index).get("ocr_production")
         if isinstance(ocr, Mapping) and ocr:
             frame_id = _integer(ocr.get("captured_frame_id"))
@@ -343,7 +354,7 @@ def build_overlay_truth_report(
             valid = False
         if _integer(span.get("selection_epoch")) <= 0:
             valid = False
-        if _integer(span.get("slot"), -1) not in range(3):
+        if _integer(span.get("slot"), -1) not in range(4):
             valid = False
         if _integer(span.get("slot_generation")) <= 0:
             valid = False
@@ -531,6 +542,7 @@ def build_overlay_truth_report(
         timeline_by_key[key] = record
 
     qualified: list[tuple[Mapping[str, Any], Mapping[str, Any], list[Mapping[str, Any]]]] = []
+    layout_by_epoch: dict[int, int] = {}
     for frame in unique_frames:
         epoch = _integer(frame.get("selection_epoch"))
         sequence = _integer(frame.get("observation_seq"))
@@ -563,15 +575,26 @@ def build_overlay_truth_report(
             report["invalid_result_count"] += 1
             _add_reason(excluded, "timeline_slots_ambiguous")
             continue
+        count = _slot_count(record)
+        truth_count = _slot_count(frame, default=_slot_count(truth))
+        if count != truth_count or layout_by_epoch.setdefault(epoch, count) != count:
+            errors.append("timeline_truth_slot_count_mismatch")
+            _add_reason(excluded, "timeline_truth_slot_count_mismatch")
+            continue
+        covering_spans = [
+            span for span in valid_spans if _integer(span.get("selection_epoch")) == epoch
+            and _integer(span.get("start_observation_seq")) <= sequence <= _integer(span.get("end_observation_seq"))
+        ]
+        if any(_integer(span.get("slot"), -1) not in range(count) for span in covering_spans):
+            errors.append("human_truth_slot_outside_layout")
+            _add_reason(excluded, "human_truth_slot_outside_layout")
+            continue
         frame_spans: list[Mapping[str, Any]] = []
         labels_valid = True
-        for slot_index in range(3):
+        for slot_index in range(count):
             matching = [
                 span
-                for span in valid_spans
-                if _integer(span.get("selection_epoch")) == epoch
-                and _integer(span.get("slot"), -1) == slot_index
-                and _integer(span.get("start_observation_seq")) <= sequence <= _integer(span.get("end_observation_seq"))
+                for span in covering_spans if _integer(span.get("slot"), -1) == slot_index
             ]
             if len(matching) != 1:
                 labels_valid = False
@@ -591,7 +614,7 @@ def build_overlay_truth_report(
                 slot_generation=_integer(frame_spans[slot_index].get("slot_generation")),
                 captured_frame_id=captured_frame_id,
             )
-            for slot_index in range(3)
+            for slot_index in range(count)
         )
         if stale:
             report["invalid_result_count"] += 1
@@ -628,7 +651,7 @@ def build_overlay_truth_report(
             span_last_at[span_key] = max(span_last_at.get(span_key, ready_at), ready_at)
 
     first_correct: dict[tuple[int, int, int, int, int], dict[str, Any]] = {}
-    all_three_by_state: dict[tuple[int, tuple[tuple[int, int, int, int, int], ...]], float] = {}
+    all_correct_by_state: dict[tuple[int, tuple[tuple[int, int, int, int, int], ...]], float] = {}
     false_ready_records: list[dict[str, Any]] = []
     for frame, record, frame_spans in qualified:
         epoch = _integer(frame.get("selection_epoch"))
@@ -684,7 +707,7 @@ def build_overlay_truth_report(
                 for slot_index, span in enumerate(frame_spans)
             )
             state_key = (epoch, state_span_keys)
-            all_three_by_state[state_key] = min(all_three_by_state.get(state_key, ready_at), ready_at)
+            all_correct_by_state[state_key] = min(all_correct_by_state.get(state_key, ready_at), ready_at)
 
     report["false_ready"] = {"count": len(false_ready_records), "records": false_ready_records}
     report["first_correct_per_slot"] = sorted(
@@ -695,34 +718,27 @@ def build_overlay_truth_report(
             item["slot_generation"],
         ),
     )
-    all_three_details = [
-        {
-            "selection_epoch": state_key[0],
-            "slot_generations": [span_key[2] for span_key in state_key[1]],
-            "latency_ms": round((ready_at - state_started_at[state_key]) * 1000.0, 3),
+    for count, key in ((3, "all_three_correct"), (4, "all_four_correct")):
+        expected_states = {state_key for state_key in state_started_at if len(state_key[1]) == count}
+        complete = {state_key: all_correct_by_state[state_key] for state_key in expected_states if state_key in all_correct_by_state}
+        details = [
+            {
+                "selection_epoch": state_key[0],
+                "slot_generations": [span_key[2] for span_key in state_key[1]],
+                "latency_ms": round((ready_at - state_started_at[state_key]) * 1000.0, 3),
+            }
+            for state_key, ready_at in sorted(complete.items())
+        ]
+        samples = [float(item["latency_ms"]) for item in details]
+        p95 = _percentile(samples, 95)
+        report[key] = {
+            "count": len(samples), "expected_state_count": len(expected_states),
+            "samples_ms": samples, "states": details, "p95_ms": p95,
+            "target_p95_ms": ALL_THREE_CORRECT_TARGET_MS,
+            "passed": bool(not errors and report["invalid_result_count"] == 0
+                           and expected_states and expected_states == set(complete)
+                           and p95 is not None and p95 <= ALL_THREE_CORRECT_TARGET_MS),
         }
-        for state_key, ready_at in sorted(all_three_by_state.items())
-    ]
-    all_three_samples = [float(item["latency_ms"]) for item in all_three_details]
-    all_three_p95 = _percentile(all_three_samples, 95)
-    expected_states = set(state_started_at)
-    all_three_passed = bool(
-        not errors
-        and report["invalid_result_count"] == 0
-        and expected_states
-        and expected_states == set(all_three_by_state)
-        and all_three_p95 is not None
-        and all_three_p95 <= ALL_THREE_CORRECT_TARGET_MS
-    )
-    report["all_three_correct"] = {
-        "count": len(all_three_samples),
-        "expected_state_count": len(expected_states),
-        "samples_ms": all_three_samples,
-        "states": all_three_details,
-        "p95_ms": all_three_p95,
-        "target_p95_ms": ALL_THREE_CORRECT_TARGET_MS,
-        "passed": all_three_passed,
-    }
 
     unconfirmed: list[dict[str, Any]] = []
     span_by_key: dict[tuple[int, int, int, int, int], Mapping[str, Any]] = {}
@@ -769,10 +785,14 @@ def build_overlay_truth_report(
         "valid_result_bindings": bool(qualified and report["invalid_result_count"] == 0),
         "zero_false_ready": bool(qualified and not false_ready_records),
         "all_truth_spans_confirmed": bool(qualified and not unconfirmed),
-        "all_three_correct_latency": all_three_passed,
+        "all_slots_correct_latency": bool(
+            state_started_at and all(report["all_three_correct" if count == 3 else "all_four_correct"]["passed"]
+                                     for count in {len(state_key[1]) for state_key in state_started_at})
+        ),
     }
     report["gates"] = gates
     report["passed"] = all(gates.values())
+    report["gates"]["all_three_correct_latency"] = report["all_three_correct"]["passed"]
     return report
 
 

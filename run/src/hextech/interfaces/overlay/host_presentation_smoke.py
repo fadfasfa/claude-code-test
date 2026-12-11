@@ -34,6 +34,9 @@ SMOKE_CAPTURE_MARKER = "#FF00FF"
 SMOKE_CAPTURE_MARKER_BOX = (12, 12, 72, 72)
 SMOKE_CAPTURE_POINTS = ((24, 24), (42, 42), (60, 60))
 SMOKE_CAPTURE_TOLERANCE = 20
+SMOKE_FOUR_CARD_PANELS = [
+    [.08, .30, .26, .81], [.30, .30, .48, .81], [.52, .30, .70, .81], [.74, .30, .92, .81],
+]
 
 
 def _capture_exclusion_probe(
@@ -85,7 +88,7 @@ def _capture_exclusion_probe(
     }
 
 
-def _ready_fixture_model() -> OverlayRenderModel:
+def _ready_fixture_model(slot_count: int = 3) -> OverlayRenderModel:
     stats = [
         {
             "slot": slot,
@@ -99,7 +102,7 @@ def _ready_fixture_model() -> OverlayRenderModel:
             "status_text": "",
             "synergy_status": "READY",
         }
-        for slot in range(3)
+        for slot in range(slot_count)
     ]
     synergies = [
         {
@@ -113,14 +116,16 @@ def _ready_fixture_model() -> OverlayRenderModel:
             "data_status": "READY",
             "status_text": "",
         }
-        for slot in range(3)
+        for slot in range(slot_count)
     ]
     return {"stats": stats, "synergies": synergies}  # type: ignore[return-value]
 
 
-def run_presentation_smoke(*, timeout_ms: int = 5000) -> dict[str, Any]:
+def run_presentation_smoke(*, timeout_ms: int = 5000, slot_count: int = 3) -> dict[str, Any]:
     """在一个 Tk 事件循环中验证模拟游戏窗口上方的 Overlay 像素。"""
 
+    if slot_count not in (3, 4):
+        raise ValueError("unsupported_smoke_slot_count")
     _set_dpi_awareness()
     config = build_overlay_window_config()
     config["width"] = SMOKE_WIDTH
@@ -198,17 +203,23 @@ def run_presentation_smoke(*, timeout_ms: int = 5000) -> dict[str, Any]:
         nonlocal canvas_item_count, draw_count, redraw_pending
         rect = cast(tuple[int, int, int, int], visibility["target_rect"])
         snapshot = {
+            "slot_count": slot_count,
             "source": {
-                "layout_id": "packaged_presentation_smoke",
+                "layout_id": "four-card-observed" if slot_count == 4 else "packaged_presentation_smoke",
+                "slot_panels": SMOKE_FOUR_CARD_PANELS if slot_count == 4 else [],
+                "client_rect": list(rect),
+                "window_hwnd": visibility["target_hwnd"],
                 "button_box": [0, rect[3] - rect[1] - 32, rect[2] - rect[0], rect[3] - rect[1]],
-            }
+            },
+            "slots": [{"slot": index, "state": "ready", "name": f"合成验收 {index + 1}"}
+                      for index in range(slot_count)],
         }
         present_overlay_model(
             canvas,
             config,
             visibility,
             snapshot,
-            _ready_fixture_model(),
+            _ready_fixture_model(slot_count),
             ready_frame=True,
         )
         canvas.create_rectangle(
@@ -247,7 +258,8 @@ def run_presentation_smoke(*, timeout_ms: int = 5000) -> dict[str, Any]:
 
     def start() -> None:
         nonlocal last_error
-        rect = _window_client_rect_on_screen(_root_hwnd(target))
+        hwnd = _root_hwnd(target)
+        rect = _window_client_rect_on_screen(hwnd)
         if rect is None or rect[2] - rect[0] < 100 or rect[3] - rect[1] < 100:
             last_error = "simulated_target_rect_unavailable"
             finish()
@@ -255,6 +267,7 @@ def run_presentation_smoke(*, timeout_ms: int = 5000) -> dict[str, Any]:
         visibility.update(
             {
                 "target_rect": rect,
+                "target_hwnd": hwnd,
                 "pending_geometry": (
                     f"{rect[2] - rect[0]}x{rect[3] - rect[1]}"
                     f"{rect[0]:+d}{rect[1]:+d}"
@@ -315,7 +328,9 @@ def run_presentation_smoke(*, timeout_ms: int = 5000) -> dict[str, Any]:
         )
         == 0.0,
         "borderless_resumed": visibility.get("game_window_mode_status") == "supported",
-        "three_ready_rows": len(_ready_fixture_model()["stats"]) == 3,
+        ("three_ready_rows" if slot_count == 3 else "four_ready_rows"): (
+            presentation.get("drawn_stat_slots") == list(range(slot_count)) and presentation.get("ready_frame") is True
+        ),
         "canvas_items": canvas_item_count > 0,
         "hwnd_mapped": bool(presentation.get("overlay_hwnd"))
         and bool(presentation.get("ws_visible")),
@@ -336,6 +351,8 @@ def run_presentation_smoke(*, timeout_ms: int = 5000) -> dict[str, Any]:
     return {
         "ok": all(checks.values()) and presentation.get("state") == "composed" and not timed_out,
         "build_id": current_build_id(),
+        "slot_count": slot_count,
+        "display_layout": dict(visibility.get("display_layout") or {}),
         "elapsed_seconds": round(time.monotonic() - started_at, 3),
         "simulated_target_background": SMOKE_BACKGROUND,
         "checks": checks,

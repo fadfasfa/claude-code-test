@@ -5,13 +5,19 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
-from hextech.modules.vision.events import build_overlay_event
+from hextech.modules.vision.events import (
+    FOUR_CARD_LAYOUT_ID,
+    MAX_SLOT_COUNT,
+    SLOT_COUNT,
+    build_overlay_event,
+    event_slot_count,
+    observed_slot_panels,
+)
 from hextech.infrastructure.vision.matcher import unknown_slot
 from hextech.infrastructure.vision.state_models import SlotTrack
 from hextech.infrastructure.vision.scene_negative import SceneNegativeState, evaluate_scene_negative
 SCENE_ENTER_FRAMES = 2  # 场景连续出现 N 帧后判定为"进入"
 SCENE_EXIT_FRAMES = 2   # 场景连续消失 N 帧后判定为"退出"
-SLOT_COUNT = 3          # 海克斯三选一槽位数
 RESIDUE_HOLD_FRAMES = 2  # 普通残影只短暂沿用，避免选择结束后长时间残留
 PARTIAL_SCENE_GRACE_SECONDS = 0.75
 READY_SCENE_GRACE_SECONDS = 0.75
@@ -73,6 +79,13 @@ class SelectionTracker:
     _revision_changed: bool = False
     slots: list[SlotTrack] = field(default_factory=lambda: [SlotTrack() for _ in range(SLOT_COUNT)])
     _scene_negative_state: SceneNegativeState = field(default_factory=SceneNegativeState)
+    _layout_source: dict[str, Any] = field(default_factory=dict)
+
+    def _build_scene_event(self, slots, *, selection_type="hextech", active=False):
+        event = build_overlay_event(slots, source_tag="vision-sidecar", selection_type=selection_type,
+                                    active=active, slot_count=len(self.slots))
+        event["source"].update(self._layout_source)
+        return event
 
     def reset(self) -> None:
         self._scene_negative_state = SceneNegativeState()
@@ -88,17 +101,21 @@ class SelectionTracker:
         self.scene_lost_at = 0.0
         self.selection_revision = 0
         self._revision_changed = False
+        self._layout_source.clear()
+        if len(self.slots) != SLOT_COUNT:
+            self.slots = [SlotTrack() for _ in range(SLOT_COUNT)]
         for slot in self.slots:
             slot.clear()
 
     def _body_shard_event(self, source: Mapping[str, Any]) -> dict[str, Any]:
-        event = build_overlay_event([], source_tag="vision-sidecar", selection_type="body_shard", active=False)
+        event = self._build_scene_event([], selection_type="body_shard")
         event["source"].update(
             {
                 "reason": "body_shard_only",
                 "gate_state": "blocked",
                 "scene_state": "blocked",
                 "scene_kind": "body_shard",
+                "selection_kind": "body_shard",
                 "scene_score": float(source.get("scene_score") or 0.0),
                 "selection_epoch": self.epoch,
                 "selection_revision": self.selection_revision,
@@ -112,7 +129,7 @@ class SelectionTracker:
                 "scoreboard_key_down": False,
                 "ready_slots": 0,
                 "content_ready": False,
-                "slot_states": ["detecting"] * SLOT_COUNT,
+                "slot_states": ["detecting"] * len(self.slots),
                 "stable_frames": 0,
                 "body_shard_scores": list(source.get("body_shard_scores"))
                 if isinstance(source.get("body_shard_scores"), list)
@@ -164,15 +181,16 @@ class SelectionTracker:
         completed_epoch = self.epoch
         completed_revision = self.selection_revision
         completed_fragment = self.body_shard_latched
-        self.reset()
         completed_type = "body_shard" if completed_fragment else "hextech"
-        event = build_overlay_event([], source_tag="vision-sidecar", selection_type=completed_type, active=False)
+        event = self._build_scene_event([], selection_type=completed_type)
+        self.reset()
         event["source"].update(
             {
                 "reason": reason,
                 "gate_state": "inactive",
                 "scene_state": "absent",
                 "scene_kind": completed_type,
+                "selection_kind": "body_shard" if completed_fragment else event["source"].get("selection_kind", "unknown"),
                 "scene_score": float(source.get("scene_score") or 0.0),
                 "selection_epoch": completed_epoch,
                 "selection_revision": completed_revision,
@@ -181,6 +199,9 @@ class SelectionTracker:
                 "scene_present": False,
                 "selection_button_present": bool(source.get("selection_button_present")),
                 "selection_click": bool(source.get("selection_click")),
+                "transition_source": str(source.get("transition_source") or ""),
+                "transition_kind": str(source.get("transition_kind") or ""),
+                "transition_slot": source.get("transition_slot"),
                 "scoreboard_key_down": False,
                 "ready_slots": 0,
                 "content_ready": False,
@@ -233,12 +254,7 @@ class SelectionTracker:
             for index, track in enumerate(self.slots)
         ]
         ready_slots = sum(slot.get("state") == "ready" for slot in rendered_slots)
-        event = build_overlay_event(
-            rendered_slots,
-            source_tag="vision-sidecar",
-            selection_type="hextech",
-            active=False,
-        )
+        event = self._build_scene_event(rendered_slots)
         event["source"].update(
             {
                 "reason": reason,
@@ -257,7 +273,7 @@ class SelectionTracker:
                 "selection_click": False,
                 "scoreboard_key_down": bool(scoreboard_key_down),
                 "ready_slots": ready_slots,
-                "content_ready": ready_slots == SLOT_COUNT,
+                "content_ready": ready_slots == len(self.slots),
                 "slot_states": [str(slot.get("state") or "detecting") for slot in rendered_slots],
                 "stable_frames": self.scene_frames,
                 "cursor_over_cards": False,
@@ -288,18 +304,17 @@ class SelectionTracker:
             for index, track in enumerate(self.slots)
         ]
         ready_slots = sum(slot.get("state") == "ready" for slot in resolved_slots)
-        event = build_overlay_event(
+        four_card_unverified = len(self.slots) == MAX_SLOT_COUNT and not observed_slot_panels(source)
+        event = self._build_scene_event(
             resolved_slots,
-            source_tag="vision-sidecar",
-            selection_type="hextech",
-            active=bool(self.scene_active and ready_slots > 0),
+            active=bool(self.scene_active and ready_slots > 0 and not four_card_unverified),
         )
         event["source"].update(
             {
                 "reason": reason or ("hover_occluded" if hover_occluded else "scene_residue_hold"),
                 "gate_state": (
                     "visible_ready"
-                    if ready_slots == SLOT_COUNT
+                    if ready_slots == len(self.slots)
                     else "visible_partial"
                     if ready_slots > 0
                     else "detecting"
@@ -307,7 +322,7 @@ class SelectionTracker:
                 "scene_state": "active",
                 "scene_kind": "hextech",
                 "scene_score": float(source.get("scene_score") or 0.0),
-                "layout_id": str(source.get("layout_id") or ""),
+                "layout_id": self._layout_source.get("layout_id") or str(source.get("layout_id") or ""),
                 "button_box": list(source.get("button_box") or []),
                 "layout_transform": source.get("layout_transform")
                 if isinstance(source.get("layout_transform"), Mapping)
@@ -322,7 +337,7 @@ class SelectionTracker:
                 "transition_slot": source.get("transition_slot"),
                 "scoreboard_key_down": False,
                 "ready_slots": ready_slots,
-                "content_ready": ready_slots == SLOT_COUNT,
+                "content_ready": ready_slots == len(self.slots),
                 "slot_states": [str(slot.get("state") or "detecting") for slot in resolved_slots],
                 "stable_frames": self.scene_frames,
                 "blocking_modal": False,
@@ -340,6 +355,7 @@ class SelectionTracker:
                 "scene_temporal_state": temporal_state or (
                     "grace_hold" if grace_seconds > 0.0 else "stable"
                 ),
+                "transient_pause": four_card_unverified,
                 "scene_grace_seconds": round(max(0.0, grace_seconds), 3),
                 "scene_grace_elapsed_seconds": round(max(0.0, grace_elapsed_seconds), 3),
                 "panel_scores": list(source.get("panel_scores"))
@@ -423,6 +439,37 @@ class SelectionTracker:
         reason = str(source.get("reason") or "")
         if reason == "capture_roi_invalid":
             return self.pause(reason, source=source)
+        count = event_slot_count(raw_event)
+        raw_scene_present = bool(source.get("scene_present") or source.get("selection_window_active"))
+        if reason == "selection_layout_unverified" or not count:
+            return self.block("selection_layout_unverified")
+        if (len(self.slots) == MAX_SLOT_COUNT and source.get("selection_button_present")
+            and not raw_scene_present and reason not in {"body_shard_only", "blocking_modal_present"}):
+            return self.block("selection_layout_unverified")
+        if raw_scene_present:
+            panels = observed_slot_panels(source)
+            if ((count == MAX_SLOT_COUNT and not panels)
+                or (count == SLOT_COUNT and source.get("layout_id") == FOUR_CARD_LAYOUT_ID)):
+                return self.block("selection_layout_unverified")
+            previous_panels = observed_slot_panels(self._layout_source)
+            geometry_changed = bool(panels and previous_panels and any(
+                abs(actual - previous) > .015
+                for current_box, previous_box in zip(panels, previous_panels, strict=True)
+                for actual, previous in zip(current_box, previous_box, strict=True)
+            ))
+            layout_changed = count != len(self.slots) or geometry_changed
+            if layout_changed:
+                self.reset()
+                self.slots = [SlotTrack() for _ in range(count)]
+            kind = str(source.get("selection_kind") or "unknown")
+            if kind not in {"regular_augment", "bonus_augment", "ability_upgrade", "body_shard"}:
+                kind = self._layout_source.get("selection_kind", "unknown")
+            self._layout_source = {
+                "layout_id": str(source.get("layout_id") or ""),
+                "selection_kind": kind,
+            }
+            if panels:
+                self._layout_source["slot_panels"] = [list(box) for box in (panels if layout_changed else previous_panels or panels)]
         if reason == "body_shard_only":
             if not self.body_shard_latched:
                 self.epoch += 1
@@ -449,7 +496,6 @@ class SelectionTracker:
                 return negative
 
         name_residue = source.get("name_residue") if isinstance(source.get("name_residue"), list) else []
-        raw_scene_present = bool(source.get("scene_present") or source.get("selection_window_active"))
         transition_kind = str(source.get("transition_kind") or "")
         card_click = bool(
             self.scene_active
@@ -471,7 +517,7 @@ class SelectionTracker:
             and source.get("selection_button_present")
             and (
                 source.get("card_residue")
-                or any(bool(value) for value in name_residue[:SLOT_COUNT])
+                or any(name_residue[:len(self.slots)])
             )
             and not source.get("selection_click")
             and not source.get("selection_confirmed")
@@ -521,7 +567,7 @@ class SelectionTracker:
             and not scene_present
             and (
                 source.get("card_residue")
-                or any(bool(value) for value in name_residue[:SLOT_COUNT])
+                or any(name_residue[:len(self.slots)])
                 or source.get("cursor_over_cards")
             )
         )
@@ -533,7 +579,7 @@ class SelectionTracker:
                 self.scene_lost_at = observed_at
             grace_seconds = (
                 READY_SCENE_GRACE_SECONDS
-                if ready_slot_count == SLOT_COUNT
+                if ready_slot_count == len(self.slots)
                 else PARTIAL_SCENE_GRACE_SECONDS
                 if ready_slot_count > 0
                 else EMPTY_SCENE_GRACE_SECONDS
@@ -622,23 +668,21 @@ class SelectionTracker:
             observed_at=observed_at,
         )
         ready_slots = sum(slot.get("state") == "ready" for slot in rendered_slots)
-        event = build_overlay_event(
+        event = self._build_scene_event(
             rendered_slots,
-            source_tag="vision-sidecar",
-            selection_type="hextech",
             active=bool(self.scene_active and ready_slots > 0),
         )
         scene_state = "active" if self.scene_active else "candidate"
         event["source"].update(
             {
                 "reason": "" if ready_slots else "slots_detecting",
-                "gate_state": "visible_partial" if 0 < ready_slots < SLOT_COUNT else (
-                    "visible_ready" if ready_slots == SLOT_COUNT else "detecting"
+                "gate_state": "visible_partial" if 0 < ready_slots < len(self.slots) else (
+                    "visible_ready" if ready_slots == len(self.slots) else "detecting"
                 ),
                 "scene_state": scene_state,
                 "scene_kind": str(source.get("scene_kind") or "hextech"),
                 "scene_score": float(source.get("scene_score") or 0.0),
-                "layout_id": str(source.get("layout_id") or ""),
+                "layout_id": self._layout_source.get("layout_id") or str(source.get("layout_id") or ""),
                 "layout_transform": source.get("layout_transform") if isinstance(source.get("layout_transform"), Mapping) else {},
                 "selection_epoch": self.epoch,
                 "selection_revision": self.selection_revision,
@@ -653,7 +697,7 @@ class SelectionTracker:
                 "mouse_event_observed_at": float(source.get("mouse_event_observed_at") or 0.0),
                 "scoreboard_key_down": False,
                 "ready_slots": ready_slots,
-                "content_ready": ready_slots == SLOT_COUNT,
+                "content_ready": ready_slots == len(self.slots),
                 "slot_states": [str(slot.get("state") or "detecting") for slot in rendered_slots],
                 "stable_frames": self.scene_frames,
                 "blocking_modal": False,

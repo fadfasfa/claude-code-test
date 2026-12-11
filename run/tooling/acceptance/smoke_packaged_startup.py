@@ -35,6 +35,7 @@ for import_root in (SRC_DIR, RUN_DIR):
         sys.path.insert(0, str(import_root))
 
 from tooling.build.manifest import BUNDLE_MANIFEST_SCHEMA_VERSION, RUNTIME_CONTRACT_VERSIONS  # noqa: E402
+from hextech.interfaces.desktop.foreground_audit import verified_foreground_report
 
 
 REQUIRED_PACKAGE_DIRS = (
@@ -597,7 +598,11 @@ def _validate_desktop_presentation_report(payload: dict, *, expected_build: str)
         and 0 <= hide_ms <= 100,
         "first_show_budget": isinstance(first_show_ms, (int, float)) and not isinstance(first_show_ms, bool)
         and 0 <= first_show_ms <= 300,
-        "foreground": payload.get("foreground_unchanged") is True,
+        "foreground": verified_foreground_report(
+            payload.get("foreground_audit"),
+            owner_pid=fixture.get("process_id") if isinstance(fixture, dict) else None,
+            foreground_unchanged=payload.get("foreground_unchanged"),
+        ),
         "resources": payload.get("resources_closed") is True,
         "fixture_scope": isinstance(fixture, dict) and fixture.get("kind") == "self_owned_RCLIENT_like"
         and fixture.get("real_league_acceptance") is False,
@@ -635,6 +640,26 @@ def _desktop_presentation_smoke(exe: Path, package_dir: Path, env: dict[str, str
                            f"reason={payload.get('reason', '')}")
     _validate_desktop_presentation_report(payload, expected_build=str(env.get("HEXTECH_EXPECTED_BUILD_ID") or ""))
     return payload
+
+
+def _on_requested_private_desktop(env: dict[str, str]) -> bool:
+    """A private smoke desktop can validate composition but cannot sample input-desktop pixels."""
+    expected = env.get("HEXTECH_SMOKE_PRIVATE_DESKTOP")
+    if not expected:
+        return False
+    import win32api
+    import win32service
+
+    current = win32service.GetThreadDesktop(win32api.GetCurrentThreadId())
+    current_name = win32service.GetUserObjectInformation(current, win32service.UOI_NAME)
+    visible = win32service.OpenInputDesktop(0, False, 1)  # DESKTOP_READOBJECTS
+    try:
+        visible_name = win32service.GetUserObjectInformation(visible, win32service.UOI_NAME)
+    finally:
+        visible.CloseDesktop()
+    if current_name != expected or current_name.casefold() == visible_name.casefold():
+        raise SmokeFailure("private desktop identity mismatch")
+    return True
 
 
 def _overlay_presentation_smoke(
@@ -677,17 +702,30 @@ def _overlay_presentation_smoke(
         if isinstance(payload.get("capture_exclusion_probe"), dict)
         else {}
     )
+    # The child returns code 1 when its only missing result is MSS on a non-input desktop.
+    # Keep the raw negative result visible and list precisely which live operation is pending.
+    pending_capture = (
+        completed.returncode == 1 and payload.get("ok") is False
+        and checks.get("desktop_capture_excluded") is False
+        and capture_exclusion_probe.get("state") == "unavailable"
+        and capture_exclusion_probe.get("reason") == "mss_capture_unavailable"
+        and capture_exclusion_probe.get("sample_count") == 0
+        and _on_requested_private_desktop(env)
+    )
+    if pending_capture:
+        payload["pending_live_checks"] = ["desktop_capture_excluded"]
+        payload["verification_scope"] = "private_desktop_startup_and_composition"
+    capture_verified = (capture_exclusion_probe.get("state") == "excluded"
+                        and capture_exclusion_probe.get("background_matched_count") == capture_exclusion_probe.get("sample_count"))
     if (
-        completed.returncode != 0
-        or payload.get("ok") is not True
+        not pending_capture and (completed.returncode != 0 or payload.get("ok") is not True)
         or not checks
-        or not all(checks.values())
+        or any(value is not True for key, value in checks.items() if key != "desktop_capture_excluded" or not pending_capture)
         or presentation.get("state") != "composed"
         or not isinstance(presentation.get("composition_probe"), dict)
         or presentation["composition_probe"].get("state") != "excluded"
-        or capture_exclusion_probe.get("state") != "excluded"
         or capture_exclusion_probe.get("probe_contract") != "mss_capture_exclusion_v1"
-        or capture_exclusion_probe.get("background_matched_count") != capture_exclusion_probe.get("sample_count")
+        or not (capture_verified or pending_capture)
     ):
         raise SmokeFailure(
             f"Overlay presentation smoke 失败：code={completed.returncode} payload={payload}"
@@ -1180,6 +1218,10 @@ def main() -> int:
         "package_dir": str(smoke_root),
         "fixtures": fixture_results,
     }
+    pending = sorted({check for item in fixture_results.values()
+                      for check in item.get("overlay_presentation_smoke", {}).get("pending_live_checks", [])})
+    if pending:
+        result.update(verification_scope="private_desktop_startup_and_composition", pending_live_checks=pending)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     if result["ok"] and not args.keep:
         if not _cleanup_smoke_root(smoke_root):

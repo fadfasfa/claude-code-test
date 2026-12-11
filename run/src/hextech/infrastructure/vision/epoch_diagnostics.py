@@ -9,7 +9,7 @@ from copy import deepcopy
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from hextech.infrastructure.vision.sidecar_common import SLOT_COUNT
+from hextech.modules.vision.events import SLOT_COUNT, event_slot_count
 
 
 def _metric_contract() -> dict[str, Any]:
@@ -39,10 +39,8 @@ class EpochRecognitionAccumulator:
         self.truncated = False
         self.history_complete = True
         self.first_full_ready_ms: float | None = None
-        self.slots = [{"slot": index, "first_ready_ms": None, "acceptance_rule": "",
-                       "first_ready_identity": None, "card_latency_ms": None,
-                       "last_pending": {}, "rejection_counts": {}, "ocr_rejection_counts": {}}
-                      for index in range(SLOT_COUNT)]
+        self.slot_count = SLOT_COUNT
+        self.slots: list[dict[str, Any]] = []
 
     def observe(self, entry: Mapping[str, Any]) -> None:
         if entry.get("observation_kind") == "diagnostic_truncated":
@@ -58,8 +56,16 @@ class EpochRecognitionAccumulator:
         completed = entry.get("recognition_completed_at") or captured
         if not isinstance(completed, (float, int)) or not math.isfinite(completed) or completed < captured:
             return
+        slot_count = event_slot_count(entry)
+        if not slot_count or (self.started_at is not None and slot_count != self.slot_count):
+            return
         if self.started_at is None:
             self.started_at = float(captured)
+            self.slot_count = slot_count
+            self.slots = [{"slot": index, "first_ready_ms": None, "acceptance_rule": "",
+                           "first_ready_identity": None, "card_latency_ms": None,
+                           "last_pending": {}, "rejection_counts": {}, "ocr_rejection_counts": {}}
+                          for index in range(slot_count)]
         self.last_captured_at = float(captured)
         self.observations += 1
         elapsed = round((completed - self.started_at) * 1000, 3)
@@ -67,7 +73,7 @@ class EpochRecognitionAccumulator:
         if not isinstance(rows, list):
             return
         ready = 0
-        for index, raw in enumerate(rows[:SLOT_COUNT]):
+        for index, raw in enumerate(rows[:slot_count]):
             if not isinstance(raw, Mapping):
                 continue
             slot = self.slots[index]
@@ -95,7 +101,7 @@ class EpochRecognitionAccumulator:
                     "required_hits": int(raw.get("required_hits") or 0),
                     "ocr_state": str(production.get("state") or "")[:80],
                     "ocr_reason": str(production.get("reason") or "")[:80]}
-        if ready == SLOT_COUNT and self.first_full_ready_ms is None:
+        if ready == slot_count and self.first_full_ready_ms is None:
             self.first_full_ready_ms = elapsed
 
     def summary(self) -> dict[str, Any]:
@@ -106,7 +112,7 @@ class EpochRecognitionAccumulator:
 
 
 def build_epoch_recognition_summary(entries: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    """只保存三个槽位的等待证据，不保存 OCR 文本、截图或无界历史。"""
+    """按已声明槽数记录 epoch 的等待证据。"""
 
     observations = [
         entry for entry in entries
@@ -116,20 +122,22 @@ def build_epoch_recognition_summary(entries: Sequence[Mapping[str, Any]]) -> dic
         and entry.get("observation_kind", "recognition") == "recognition"
         and entry.get("capture_status", "captured") == "captured"
         and isinstance(entry.get("captured_at"), (int, float))
+        and event_slot_count(entry)
     ]
     truncated = any(entry.get("observation_kind") == "diagnostic_truncated" for entry in entries)
     if not observations:
         return {**_metric_contract(), "observations": 0, "slots": [], "truncated": truncated}
     started_at = float(observations[0]["captured_at"])
     slots: list[dict[str, Any]] = []
-    for index in range(SLOT_COUNT):
+    slot_count = event_slot_count(observations[0])
+    for index in range(slot_count):
         first_ready_ms = None
         last_pending: dict[str, Any] = {}
         acceptance_rule = ""
         first_ready_identity = None
         for entry in observations:
             raw_slots = entry.get("slots")
-            if not isinstance(raw_slots, list) or index >= len(raw_slots):
+            if not isinstance(raw_slots, list) or index >= len(raw_slots) or event_slot_count(entry) != slot_count:
                 continue
             slot = raw_slots[index]
             if not isinstance(slot, Mapping):

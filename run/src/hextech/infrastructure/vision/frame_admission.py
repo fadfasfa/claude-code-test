@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 import math
 
-from hextech.modules.vision.events import build_overlay_event
+from hextech.modules.vision.events import event_slot_count
 
 
 def frame_key(raw: Mapping[str, Any]) -> tuple:
@@ -32,11 +32,11 @@ def begin_frame(tracker: Any, raw: Mapping[str, Any]) -> SceneFrameTicket | None
         return None
     tracker._last_scene_frame_key = key
     source = raw.get("source") or {}
-    if tracker.scene_active and not tracker.body_shard_latched and source.get("selection_click") and source.get("transition_kind") == "reroll":
+    if (tracker.scene_active and len(tracker.slots) == event_slot_count(raw) and not tracker.body_shard_latched
+        and source.get("selection_click") and source.get("transition_kind") == "reroll"):
         from .slot_reducer import begin_explicit_transition
-        targets = set(source.get("cursor_over_slots") or [])
-        if source.get("transition_source") == "async_mouse_down" and isinstance(source.get("transition_slot"), int):
-            targets.add(source["transition_slot"])
+        transition_slot = source.get("transition_slot")
+        targets = {transition_slot} if type(transition_slot) is int else set(source.get("cursor_over_slots") or [])
         for index in targets:
             if 0 <= index < len(tracker.slots):
                 begin_explicit_transition(tracker.slots[index], observed_at=key[3], frame_id=key[2],
@@ -82,13 +82,13 @@ def finish_frame(tracker: Any, ticket: SceneFrameTicket, raw: Mapping[str, Any])
     slots, _, raw_slots, _ = tracker._reduce_slots(raw, source, observed_at=observed_at,
                                                  pending_only=ticket.pending_only)
     count = sum(s.get("state") == "ready" for s in slots)
-    event = build_overlay_event(slots, source_tag="vision-sidecar", selection_type="hextech",
-                                active=bool(tracker.scene_active and count))
+    slot_count = len(tracker.slots)
+    event = tracker._build_scene_event(slots, active=bool(tracker.scene_active and count))
     event["source"].update(dict(ticket.event.get("source") or {}))
     event["source"].update(selection_revision=tracker.selection_revision, ready_slots=count,
-                            content_ready=count == 3, slot_states=[s.get("state", "detecting") for s in slots],
+                            content_ready=count == slot_count, slot_states=[s.get("state", "detecting") for s in slots],
                             frame_phase="identity", matching_timing=dict(source.get("matching_timing") or {}))
-    event["source"]["gate_state"] = "visible_ready" if count == 3 else "visible_partial" if count else "detecting"
+    event["source"]["gate_state"] = "visible_ready" if count == slot_count else "visible_partial" if count else "detecting"
     if event["source"].get("reason") in {"", "slots_detecting"}:
         event["source"]["reason"] = "" if count else "slots_detecting"
     event["timing"] = dict(timing)

@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import logging
 import json
-import queue
 import time
 import tkinter as tk
 from copy import deepcopy
@@ -13,7 +12,10 @@ from typing import Any, Mapping
 
 from hextech.contracts import GameSessionState, PresentationMode, VisionSlotState
 from hextech.interfaces.overlay.gameflow import GameflowState
-from hextech.interfaces.overlay.host_common import WindowTargetPoller
+from hextech.interfaces.overlay.display_contract import selection_kind, trusted_slot_layout
+from hextech.interfaces.overlay.host_common import (
+    WindowTargetPoller, _drain_hotkey_requests as _drain_hotkey_requests, _draw_waiting_status as _draw_waiting_status,
+)
 from hextech.interfaces.overlay.host_platform import (
     _is_game_window_foreground,
     _root_hwnd,
@@ -42,6 +44,7 @@ from hextech.modules.session.build_identity import (
 )
 from hextech.modules.session.evidence import build_evidence_bundle, build_render_signature
 from hextech.modules.data.ports.paths import get_var_dir
+from hextech.modules.vision.events import event_slot_count
 from hextech.modules.vision.window import is_window_renderable
 from .host_geometry import refresh_bound_geometry
 
@@ -86,6 +89,7 @@ def _sync_event_visibility(
     selection_window_active = _snapshot_selection_window_active(snapshot)
     event_error = str(snapshot.get("error") or "").strip()
     source = _string_key_mapping(snapshot.get("source"))
+    layout_trusted = trusted_slot_layout(snapshot, game_hwnd, game_rect)
     blocking_modal = bool(source.get("blocking_modal"))
     transient_pause = bool(source.get("transient_pause"))
     stale_hold_active = bool(source.get("stale_event_hold_active"))
@@ -96,11 +100,12 @@ def _sync_event_visibility(
         and not event_error
         and not blocking_modal
         and not transient_pause
+        and layout_trusted
     ):
         if not stale_hold_active:
             visibility["last_active_event"] = deepcopy(snapshot)
             visibility.pop("event_stale_hold_until", None)
-    elif selection_window_active is False or blocking_modal or (
+    elif selection_window_active is False or blocking_modal or not layout_trusted or (
         selection_window_active is True and ready_slots <= 0
     ):
         visibility.pop("last_active_event", None)
@@ -133,6 +138,9 @@ def _sync_event_visibility(
                 selection_window_active = _snapshot_selection_window_active(snapshot)
                 event_error = ""
                 source = _string_key_mapping(snapshot.get("source"))
+                layout_trusted = trusted_slot_layout(snapshot, game_hwnd, game_rect)
+                ready_slots = _snapshot_ready_slot_count(snapshot)
+                content_ready = _snapshot_has_complete_ready_slots(snapshot)
                 stale_hold_active = True
             else:
                 visibility.pop("last_active_event", None)
@@ -171,7 +179,11 @@ def _sync_event_visibility(
             game_window_mode_status=str(
                 visibility.get("game_window_mode_status") or "supported"
             ),
+            slot_count=event_slot_count(snapshot),
+            layout_trusted=layout_trusted,
         )
+    elif should_show and not layout_trusted:
+        should_show, reason = False, "slot_layout_unavailable"
     capture_exclusion = visibility.get("capture_exclusion")
     if (
         bool(config.get("capture_exclusion_required", False))
@@ -187,6 +199,7 @@ def _sync_event_visibility(
     visibility["game_foreground"] = game_foreground
     visibility["content_ready"] = content_ready
     visibility["ready_slots"] = ready_slots
+    visibility["slot_count"] = event_slot_count(snapshot)
     visibility["selection_window_active"] = selection_window_active
     visibility["event_error"] = event_error
     visibility["blocking_modal"] = blocking_modal
@@ -213,26 +226,6 @@ def _sync_event_visibility(
     return should_show
 
 
-def _draw_waiting_status(canvas: tk.Canvas, reason: str) -> None:
-    """非选择态只显示轻量提示，不能把空事件重新解释为三张检测中卡片。"""
-
-    message = {
-        "selection_completed": "海克斯选择已完成，等待下一次选择",
-        "waiting_context": "等待英雄上下文",
-        "waiting_gameflow": "等待游戏状态",
-    }.get(reason, "等待海克斯选择")
-    canvas.delete("all")
-    canvas.create_rectangle(8, 8, 420, 42, fill="#010A13", outline="#785A28")
-    canvas.create_text(
-        20,
-        25,
-        text=message,
-        fill="#F0E6D2",
-        anchor="w",
-        font=("Microsoft YaHei UI", 11, "bold"),
-    )
-
-
 def _write_real_session_evidence(
     root: tk.Tk,
     state: GameSessionState,
@@ -251,11 +244,20 @@ def _write_real_session_evidence(
         or state.context.local_champion_id is None
         or state.recommendation is None
         or vision is None
-        or len(vision.slots) != 3
+        or len(vision.slots) != event_slot_count(snapshot)
+        or (event_slot_count(snapshot) == 4 and not _snapshot_has_complete_ready_slots(snapshot))
         or any(slot.state is not VisionSlotState.READY for slot in vision.slots)
     ):
         return
-    if str(presentation_status(visibility).get("state") or "") != "composed":
+    presentation = presentation_status(visibility)
+    if presentation.get("state") != "composed" or (
+        event_slot_count(snapshot) == 4 and (
+            not presentation.get("ready_frame")
+            or presentation.get("event_slot_count") != 4
+            or presentation.get("event_selection_epoch") != int(vision.epoch)
+            or presentation.get("event_selection_revision") != int(vision.selection_revision)
+        )
+    ):
         return
     revision = max(1, int(vision.selection_revision))
     rows = [dict(item) for item in model.get("stats", []) if isinstance(item, Mapping)]
@@ -309,6 +311,8 @@ def _write_real_session_evidence(
         },
         render_summary={
             "rows": render_rows,
+            "slot_count": event_slot_count(snapshot),
+            "drawn_stat_slots": list(presentation.get("drawn_stat_slots") or []),
             "synergies": [dict(item) for item in model.get("synergies", []) if isinstance(item, Mapping)],
             "event_slots": [dict(item) for item in event_slots if isinstance(item, Mapping)],
             "acceptance_rules": [
@@ -462,7 +466,7 @@ def _write_overlay_session_report(
                 if isinstance(candidate, Mapping)
             ],
         }
-        for index, item in enumerate(slots[:3])
+        for index, item in enumerate(slots[:event_slot_count(snapshot)])
         if isinstance(item, Mapping)
     ]
     safe_rows = [
@@ -498,7 +502,7 @@ def _write_overlay_session_report(
             "stats_tone": str(item.get("stats_tone") or "default"),
             "low_sample_outline": bool(item.get("low_sample_outline")),
         }
-        for index, item in enumerate(rows[:3])
+        for index, item in enumerate(rows[:event_slot_count(snapshot)])
         if isinstance(item, Mapping)
     ]
     session_id = str(source.get("session_id") or (state.session_id if state is not None else "") or "")
@@ -527,6 +531,8 @@ def _write_overlay_session_report(
         "stats_generation_id": stats_generation_id,
         "selection_epoch": int(source.get("selection_epoch") or 0),
         "selection_revision": int(source.get("selection_revision") or 0),
+        "slot_count": event_slot_count(snapshot),
+        "selection_kind": selection_kind(snapshot),
         "dpi_scale": dpi_scale,
         "typography": typography,
         "visible_reason": str(visibility.get("visibility_reason") or ""),
@@ -608,6 +614,7 @@ def _write_overlay_session_report(
             "active": bool(snapshot.get("active")),
             "error": str(snapshot.get("error") or ""),
             "selection_type": str(snapshot.get("selection_type") or ""),
+            "slot_count": event_slot_count(snapshot),
             "cursor_over_slots": list(source.get("cursor_over_slots"))
             if isinstance(source.get("cursor_over_slots"), list)
             else [],
@@ -622,6 +629,8 @@ def _write_overlay_session_report(
             "stats_generation_id": stats_generation_id,
             "selection_epoch": int(source.get("selection_epoch") or 0),
             "selection_revision": int(source.get("selection_revision") or 0),
+            "selection_kind": selection_kind(snapshot),
+            "layout_id": str(source.get("layout_id") or ""),
             "dpi_scale": dpi_scale,
             "scene_state": str(source.get("scene_state") or ""),
             "selection_window_active": bool(source.get("selection_window_active")),
@@ -645,7 +654,7 @@ def _write_overlay_session_report(
             "error": str((context or {}).get("error") or "") if isinstance(context, Mapping) else "",
             "player_level": (context or {}).get("player_level") if isinstance(context, Mapping) else None,
         },
-        "drawn_statistics": dict(visibility.get("drawn_statistics") or {}),
+        "drawn_statistics": dict(visibility.get("drawn_statistics") or {}) if visibility.get("window_visible") else {},
         "stats_scope": dict(visibility.get("pinned_stats_scope") or {})
         if isinstance(visibility.get("pinned_stats_scope"), Mapping)
         else {},
@@ -706,18 +715,6 @@ def _write_overlay_session_report(
     visibility["report_queue_depth"] = status["queue_depth"]
     visibility["report_dropped_count"] = status["dropped_count"]
     return accepted
-
-
-def _drain_hotkey_requests(request_queue: "queue.Queue[str]", visibility: dict[str, Any]) -> None:
-    while True:
-        try:
-            request = request_queue.get_nowait()
-        except queue.Empty:
-            return
-        if request == "toggle_mode":
-            visibility["display_mode"] = (
-                "compact" if visibility.get("display_mode") == "expanded" else "expanded"
-            )
 
 
 def _snapshot_window_target(snapshot: Mapping[str, Any]) -> tuple[int, tuple[int, int, int, int]] | None:

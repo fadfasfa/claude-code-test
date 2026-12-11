@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, wait
 import queue
 from .responsive_view import DesktopResponsiveMixin
 from .responsive_layout import DesktopLayout
@@ -36,6 +37,9 @@ from hextech.interfaces.desktop.app_view import DesktopViewMixin
 from hextech.interfaces.desktop.service_manager import ServiceManager
 # 保留 app.ui_runtime 兼容注入点，集成测试和嵌入方可替换进程启动函数。
 from hextech.interfaces.desktop import runtime as ui_runtime  # noqa: F401
+from hextech.interfaces.desktop.window_activation import (
+    TkDesktopRestoreError, initialize_tk_without_foreground_activation, run_owned_tk_job,
+)
 from hextech.interfaces.desktop.window_presentation import DesktopWindowPresentation
 from hextech.modules.vision.window import configure_process_dpi_awareness
 
@@ -50,6 +54,7 @@ class HextechUI(DesktopBackgroundRuntimeMixin, DesktopBootstrapMixin, DesktopCon
         self._data_runtime_factory = None
         self._runtime_owner_factory = None
         configure_process_dpi_awareness()
+        initialize_tk_without_foreground_activation()
 
         self.stop_event = threading.Event()
         self.pause_event = threading.Event()
@@ -118,6 +123,8 @@ class HextechUI(DesktopBackgroundRuntimeMixin, DesktopBootstrapMixin, DesktopCon
         }
         # 当前 generation created_at 的 epoch 秒；0 表示未知，状态行不显示时效后缀。
         self._data_created_ts = 0.0
+        self._roster_summary = None
+        self._ranking_patch = ""
         self._overlay_watchdog_lock = threading.Lock()
         self._overlay_operation_lock = threading.Lock()
         self._game_overlay_desired_enabled = bool(self.feature_flags.get("game_overlay_enabled"))
@@ -218,6 +225,19 @@ class HextechUI(DesktopBackgroundRuntimeMixin, DesktopBootstrapMixin, DesktopCon
 def run_desktop(*, seed_initializer: Callable[[], None] | None = None, data_runtime_factory=None, runtime_owner_factory=None):
     """启动桌面伴生窗口。"""
 
+    console_stop = threading.Event()
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="hextech-gui") as executor:
+        finished = executor.submit(run_owned_tk_job, _run_desktop_ui, console_stop, seed_initializer,
+                                   data_runtime_factory, runtime_owner_factory)
+        while not finished.done():
+            try:
+                wait((finished,), timeout=0.1)
+            except KeyboardInterrupt:
+                console_stop.set()
+        finished.result()
+
+
+def _run_desktop_ui(console_stop, seed_initializer, data_runtime_factory, runtime_owner_factory):
     try:
         with DesktopInstanceOwner() as instance_owner:
             ui = HextechUI()
@@ -226,7 +246,15 @@ def run_desktop(*, seed_initializer: Callable[[], None] | None = None, data_runt
             if seed_initializer is not None:
                 ui._seed_initializer = seed_initializer
             ui.attach_instance_owner(instance_owner)
+
+            def check_console_stop() -> None:
+                if console_stop.is_set():
+                    ui.exit_application()
+                elif not ui._closing:
+                    ui.root.after(100, check_console_stop)
+
             try:
+                check_console_stop()
                 ui.root.mainloop()
             except KeyboardInterrupt:
                 # Windows 控制台退出属于正常关闭请求，不能把 Tk mainloop 误报成崩溃。
@@ -238,6 +266,10 @@ def run_desktop(*, seed_initializer: Callable[[], None] | None = None, data_runt
     except DesktopBuildConflict as exc:
         show_build_conflict_message(exc.owner, exc.requester)
         raise SystemExit(3) from exc
+    except TkDesktopRestoreError as exc:
+        # 当前线程仍绑定到不可见的桌面，启动失败对话框无法接收用户操作。
+        logger.exception("Windows 桌面恢复失败，终止控制面启动。")
+        raise SystemExit(1) from exc
 
 
 if __name__ == "__main__":

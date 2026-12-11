@@ -299,9 +299,8 @@ def evaluate_scene_negative(
     transitioned: set[int] = set()
     # 明确重随使对应旧negative失效；真实generation仍由唯一slot reducer推进。
     if source.get("selection_click") and source.get("transition_kind") == "reroll":
-        transitioned = set(source.get("cursor_over_slots") or [])
-        if source.get("transition_source") == "async_mouse_down" and isinstance(source.get("transition_slot"), int):
-            transitioned.add(source["transition_slot"])
+        transition_slot = source.get("transition_slot")
+        transitioned = {transition_slot} if type(transition_slot) is int else set(source.get("cursor_over_slots") or [])
         for index in transitioned:
             state.by_slot.pop(index, None)
     raw_slots_value = raw_event.get("_raw_slots")

@@ -339,6 +339,23 @@ def test_packaged_presentation_smoke_requires_host_surface_and_capture_exclusion
     assert result["presentation"]["state"] == "composed"
     assert result["presentation"]["composition_probe"]["state"] == "excluded"
     assert result["capture_exclusion_probe"]["state"] == "excluded"
+    Completed.returncode = 1
+    expected["ok"] = False
+    expected["checks"]["desktop_capture_excluded"] = False
+    probe = expected["capture_exclusion_probe"]
+    probe.update(state="unavailable", reason="mss_capture_unavailable", sample_count=0, background_matched_count=0)
+    with pytest.raises(smoke.SmokeFailure):
+        smoke._overlay_presentation_smoke(tmp_path / "Hextech.exe", tmp_path, {})
+    monkeypatch.setattr(smoke, "_on_requested_private_desktop", lambda _: True)
+    deferred = smoke._overlay_presentation_smoke(tmp_path / "Hextech.exe", tmp_path, {})
+    assert deferred["pending_live_checks"] == ["desktop_capture_excluded"] and deferred["ok"] is False
+    expected["checks"]["host_surface_content"] = False
+    with pytest.raises(smoke.SmokeFailure):
+        smoke._overlay_presentation_smoke(tmp_path / "Hextech.exe", tmp_path, {})
+    expected["checks"]["host_surface_content"] = True
+    probe["state"] = "leaked"
+    with pytest.raises(smoke.SmokeFailure):
+        smoke._overlay_presentation_smoke(tmp_path / "Hextech.exe", tmp_path, {})
     expected["capture_exclusion_probe"]["probe_contract"] = "pil_imagegrab_capture_exclusion_v1"
     with pytest.raises(smoke.SmokeFailure):
         smoke._overlay_presentation_smoke(tmp_path / "Hextech.exe", tmp_path,

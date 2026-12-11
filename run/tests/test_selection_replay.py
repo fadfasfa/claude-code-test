@@ -32,6 +32,36 @@ def test_unknown_and_wrong_are_not_dropped_from_replay(tmp_path):
     assert not result["qualified"] and not result["temporal_acceptance"]
 
 
+def test_four_card_capture_and_replay_requires_the_fourth_annotation(tmp_path):
+    from PIL import Image
+    from test_selection_capture_cache import buffer, event
+
+    collector, _, drafts = buffer()
+    raw = event(1, ready=True)
+    raw["slot_count"] = 4
+    raw["source"].update(layout_id="four-card-observed", capture_size=[1920, 1080],
+                         slot_panels=[[x, .2, x + .16, .71] for x in (.09, .30, .51, .72)])
+    raw["slots"].append({"slot": 3, "slot_generation": 1, "state": "detecting"})
+    collector.capture(Image.new("RGB", (1920, 1080), "gold"), raw)
+    collector.observe_result(raw)
+    draft = drafts[-1]
+    persist_selection_capture(tmp_path, draft)
+    group = tmp_path / draft.diagnostic_id
+    manifest = (group / "manifest.json").read_bytes()
+    frame = json.loads(manifest)["frames"][0]
+    assert len(frame["slot_rois"]) == frame["slot_count"] == 4
+    assert all(slot["name"]["valid"] for slot in frame["slot_rois"])
+    assert "full_ready_elapsed_ms" not in frame["final_classification"]
+    truth = {"diagnostic_id": draft.diagnostic_id, "manifest_sha256": hashlib.sha256(manifest).hexdigest(),
+             "frames": [{"frame_index": 0, "expected_slots": ["11", "22", "33", "44"]}]}
+    observed = {"slots": [{"state": "ready", "augment_id": i} for i in ("11", "22", "33")]}
+    result = replay_group(group, truth, lambda _: observed)
+    assert result["evaluated_slots"] == 4 and result["unknown_slots"] == 1 and not result["qualified"]
+    truth["frames"][0]["expected_slots"].pop()
+    with pytest.raises(ValueError, match="invalid_human_frame_truth"):
+        replay_group(group, truth, lambda _: observed)
+
+
 def test_truth_must_bind_exact_capture_and_cover_every_frame(tmp_path):
     group, truth = saved(tmp_path)
     truth["frames"] = []

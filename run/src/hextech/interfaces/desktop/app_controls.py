@@ -191,6 +191,10 @@ class DesktopControlsMixin:
             font=self._ui_font(11),
         )
         self.status_line_label.pack(side=tk.LEFT)
+        self.data_versions_label = tk.Label(
+            self.status_bar, bg=UI_COLORS["base"], fg=UI_COLORS["muted"], font=self._ui_font(10),
+        )
+        self.data_versions_label.pack()
         self._render_status_line()
         self._refresh_feature_toggle_styles()
 
@@ -636,6 +640,11 @@ class DesktopControlsMixin:
         label = getattr(self, "status_line_label", None)
         if label is not None and label.winfo_exists():
             label.config(text=text, fg=color)
+        versions_label = getattr(self, "data_versions_label", None)
+        if versions_label is not None:
+            roster = self._roster_summary
+            roster_text = f"{roster[0]} 项 · {roster[1][:8]}" if roster else "待确认"
+            versions_label.config(text=f"名单 {roster_text}　统计 {self._ranking_patch or '待确认'}")
         dot = getattr(self, "status_dot", None)
         if dot is not None and dot.winfo_exists():
             try:

@@ -19,7 +19,7 @@ from hextech.modules.recommendation.display_summary import (
     ensure_display_summary,
 )
 
-from .display_geometry import display_card_panels, display_geometry_key
+from .display_geometry import SlotPanels, display_card_panels, display_geometry_key
 from .typography import OverlayTypographyMetrics, SynergyTextLayout
 
 
@@ -272,6 +272,7 @@ def synergy_display_spec(
     display_mode: str,
     *,
     prefix: str = "",
+    slot_panels: SlotPanels = (),
 ) -> dict[str, Any]:
     """解析当前卡槽、字号、元信息占位后的正文像素预算。"""
 
@@ -279,9 +280,9 @@ def synergy_display_spec(
     if width <= 1 or height <= 1:
         raise ValueError("overlay viewport is not ready")
     mode = "expanded" if str(display_mode) == "expanded" else "compact"
-    card = _ratio_box(display_card_panels((width, height))[0], (width, height))
-    card_width = max(1, card[2] - card[0])
-    card_height = max(1, card[3] - card[1])
+    cards = [_ratio_box(panel, (width, height)) for panel in (slot_panels or display_card_panels((width, height))[:1])]
+    card_width = max(1, min(card[2] - card[0] for card in cards))
+    card_height = max(1, min(card[3] - card[1] for card in cards))
     from .typography import resolve_overlay_typography
 
     typography = resolve_overlay_typography(1.0, card_size=(card_width, card_height))
@@ -306,10 +307,10 @@ def synergy_display_spec(
         bottom_pad = max(10, min(20, int(round(font_px * 0.8))))
         margin = max(max(8, min(20, int(width * 0.008))), int(round(height * 0.04)))
         synergy_gap = max(8, int(round(16 * typography["geometry_scale"])))
-        panel_height = max(0, card[1] - synergy_gap - margin)
+        panel_height = max(0, min(card[1] for card in cards) - synergy_gap - margin)
         max_lines = max(1, (panel_height - body_offset - bottom_pad) // max(1, line_height))
     return {
-        "id": f"{mode}-{width}x{height}-{display_geometry_key((width, height))[:12]}",
+        "id": f"{mode}-{width}x{height}-{display_geometry_key((width, height), slot_panels)[:12]}",
         "max_width_px": max_width,
         "font_px": font_px,
         "max_lines": max_lines,
@@ -323,6 +324,7 @@ def prepare_synergy_display_summaries(
     viewport_size: tuple[int, int],
     display_mode: str,
     cache: DisplaySummaryCache,
+    slot_panels: SlotPanels = (),
 ) -> dict[str, Any]:
     """后台按当前规格派生展示文字；原始 content 始终留在 raw_content。"""
 
@@ -348,7 +350,7 @@ def prepare_synergy_display_summaries(
         )
         if prefix:
             prefix += " · "
-        spec = synergy_display_spec(viewport_size, display_mode, prefix=prefix)
+        spec = synergy_display_spec(viewport_size, display_mode, prefix=prefix, slot_panels=slot_panels)
         with_summary = ensure_display_summary(
             {**row, "content": source_content},
             display_spec=spec,

@@ -284,6 +284,18 @@ def test_missing_stage_falls_back_to_all_and_hides_tiny_sample_rates() -> None:
     assert rendered["low_sample_outline"] is True
 
 
+def test_nonstandard_selection_keeps_card_and_suppresses_available_stage_and_all() -> None:
+    projected = apply_scoped_stage_stats(
+        _state(), stage_context=_context(None),
+        scoped_view=_view(stage_record=_record(55), all_record=_record(88)),
+        scope_status="unavailable", scope_reason="nonstandard_selection",
+    )
+    row = projected.recommendation.augment_slots[0]
+    assert row["canonical_id"] and row["status_code"] == "STAGE_UNCONFIRMED"
+    assert row["data_reason"] == "nonstandard_selection"
+    assert not row["stats"]
+
+
 def test_missing_aramkit_champion_does_not_consume_retired_blitz() -> None:
     projected = apply_scoped_stage_stats(
         _state(),

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 import logging
 import queue
@@ -13,12 +12,13 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from hextech.contracts import GameSessionState
+from hextech.interfaces.overlay.display_contract import DisplaySelectionGate, selection_kind
 from hextech.interfaces.overlay.generation_pin import selection_key
 from hextech.interfaces.overlay.host_data_preparation import OverlayDataPreparation
-from hextech.interfaces.overlay.host_input import HostInputObserver
-from hextech.interfaces.overlay.display_contract import DisplaySelectionGate
+from hextech.interfaces.overlay.host_input import HostInputObserver, record_input_timing
 from hextech.interfaces.overlay.context_gate import ContextRenderGate
 from hextech.interfaces.overlay.host_common import (
+    build_parser,
     RENDER_ERROR_BACKOFF_AFTER,
     GAME_OVERLAY_VISIBILITY_FILE,
     ForegroundEventHook,
@@ -39,7 +39,7 @@ from hextech.interfaces.overlay.host_platform import (
     build_overlay_window_config,
 )
 from hextech.interfaces.overlay.host_acceptance import render_acceptance_screenshot
-from hextech.interfaces.overlay.host_presentation import mark_canvas_drawn
+from hextech.interfaces.overlay.host_presentation import hide_overlay_presentation, mark_canvas_drawn
 from hextech.interfaces.overlay.host_presentation_smoke import run_presentation_smoke
 from hextech.interfaces.overlay.host_render_state import (
     SlotRenderCache,
@@ -82,6 +82,8 @@ from hextech.modules.data.overlay_source import (
 )
 from hextech.modules.vision.window import is_scoreboard_key_down, window_display_context
 from hextech.modules.data.ports.paths import get_var_dir
+from hextech.modules.game_context.stage_context import may_use_stage_stats
+from hextech.modules.vision.events import event_slot_count, observed_slot_panels
 from hextech.modules.vision.instance_lock import overlay_instance_lock
 from hextech.modules.vision.runtime_paths import overlay_runtime_state_path
 from hextech.interfaces.overlay.host_geometry import refresh_display_geometry
@@ -115,6 +117,7 @@ def _schedule_event_render(
     display_gate = DisplaySelectionGate()
     slot_render_cache = SlotRenderCache()
     context_gate = ContextRenderGate()
+    idle_stage_context_gate = ContextRenderGate()
     stage_runtime = OverlayStageRuntime()
     visibility["pinned_stats_scope"] = stage_runtime.pin.status()
     failure_count = 0
@@ -149,19 +152,7 @@ def _schedule_event_render(
             _drain_hotkey_requests(hotkey_queue, visibility)
             input_sample = observer.snapshot()
             snapshot = display_gate.filter(input_sample.event)
-            visibility["host_read_at"] = input_sample.host_read_at
-            visibility["input_sequence"] = input_sample.sequence
-            visibility["input_age_seconds"] = max(0.0, time.monotonic() - input_sample.observed_at) if input_sample.sequence else None
-            visibility["input_error"] = input_sample.error
-            visibility["event_read_started_at"] = input_sample.event_read_started_at
-            visibility["event_read_completed_at"] = input_sample.event_read_completed_at
-            visibility["context_requested_at"] = input_sample.context_requested_at
-            visibility["context_read_started_at"] = input_sample.context_read_started_at
-            visibility["context_read_completed_at"] = input_sample.context_read_completed_at
-            visibility["context_input_sequence"] = input_sample.context_sequence
-            visibility["context_input_error"] = input_sample.context_error
-            visibility["context_input_game_instance_id"] = input_sample.context_game_instance_id
-            visibility["context_input_age_seconds"] = input_sample.context_age_seconds
+            record_input_timing(visibility, input_sample)
             note_fast_event(
                 snapshot,
                 visibility,
@@ -185,14 +176,6 @@ def _schedule_event_render(
                 # 即使当前事件 inactive/expired，Host visibility 也必须记录实际
                 # Sidecar pool；否则迁移场景会把“尚无可显示选择”误报成代际缺失。
                 visibility["vision_pool_generation_id"] = event_vision_pool_generation_id
-            visibility["selection_completion_tracker"] = stage_runtime.observe(
-                snapshot,
-                game_instance_id=str(
-                    event_source.get("game_instance_id")
-                    or visibility.get("game_instance_id")
-                    or ""
-                ),
-            )
             tab_down = is_scoreboard_key_down()
             previous_tab_down = bool(visibility.get("scoreboard_key_down"))
             if tab_down:
@@ -248,6 +231,24 @@ def _schedule_event_render(
                 visibility["context_confirmed_at"] = 0.0
                 visibility["context_confirmed_input_sequence"] = 0
             effective_context = gate_decision.payload
+            stage_context = effective_context if gate_decision.state == "confirmed" else {}
+            if not event_source.get("selection_window_active") and event_source.get("window_hwnd"):
+                idle_stage_context = idle_stage_context_gate.evaluate(
+                    context if isinstance(context, Mapping) else {},
+                    game_instance_id=str(visibility.get("game_instance_id") or ""),
+                    window_hwnd=int(visibility.get("target_hwnd") or 0),
+                    vision_game_instance_id=str(event_source.get("game_instance_id") or ""),
+                    vision_window_hwnd=int(event_source["window_hwnd"]),
+                )
+                if idle_stage_context.state == "confirmed":
+                    stage_context = idle_stage_context.payload
+            provision_stage = getattr(preparation, "observe_unclassified_stage", None)
+            stage_receipt = provision_stage(snapshot, stage_context) if callable(provision_stage) else None
+            snapshot = stage_runtime.classify(snapshot, stage_context, confirmation=stage_receipt)
+            event_source = snapshot.get("source") if isinstance(snapshot.get("source"), Mapping) else {}
+            visibility["selection_completion_tracker"] = stage_runtime.observe(
+                snapshot, game_instance_id=str(event_source.get("game_instance_id") or visibility.get("game_instance_id") or ""),
+            )
             if (
                 previous_context_revision > 0
                 and gate_decision.context_revision <= 0
@@ -271,14 +272,33 @@ def _schedule_event_render(
                 ):
                     visibility.pop(key, None)
             current_selection_key = selection_key(snapshot)
+            completed = stage_runtime.completion_tracker.resolved_completed_count
+            use_stage_stats = may_use_stage_stats(snapshot, completed)
             shell_key = (current_selection_key, snapshot_slot_generations(snapshot))
+            slot_panels = observed_slot_panels(event_source)
+            if slot_panels or not use_stage_stats:
+                shell_key += (slot_panels, selection_kind(snapshot), use_stage_stats)
+            if not use_stage_stats:
+                slots = snapshot.get("slots")
+                shell_key += (tuple(
+                    (slot.get("state"), slot.get("augment_id"), slot.get("name"), slot.get("tier"))
+                    for slot in slots if isinstance(slot, Mapping)
+                ) if isinstance(slots, list) else (),)
             shell_drawn = False
             if (should_show and visibility.get("render_full_overlay")
                 and event_source.get("selection_window_active") is True
                 and shell_key != visibility.get("prepared_shell_key")):
                 # 首帧先排入映射；后台准备的复制/锁和状态读取不能挡住轻量反馈。
-                shell_model = slot_render_cache.build_shell(snapshot, current_selection_key=current_selection_key)
+                shell_model = slot_render_cache.build_shell(
+                    snapshot, current_selection_key=current_selection_key, use_stage_stats=use_stage_stats,
+                )
                 present_overlay_model(canvas, config, visibility, snapshot, shell_model, shell=True)
+                visibility.pop("last_render_model", None)
+                visibility.pop("render_semantic_key", None)
+                visibility.pop("session_state", None)
+                visibility.pop("drawn_statistics", None)
+                if not use_stage_stats:
+                    visibility.pop("pinned_stats_scope", None)
                 visibility["prepared_shell_key"] = shell_key
                 _sync_event_visibility(root, config, visibility, snapshot,
                                        resolved_should_show=True, canvas=canvas)
@@ -295,10 +315,11 @@ def _schedule_event_render(
                 else:
                     request_key = preparation.request(
                         snapshot, {**effective_context, "context_revision": gate_decision.context_revision},
-                        completed=stage_runtime.completion_tracker.resolved_completed_count,
+                        completed=completed,
                         host_read_at=float(visibility["host_read_at"]),
                         viewport_size=request_viewport,
                         display_mode=str(visibility.get("display_mode") or "compact"),
+                        classified_confirmation=stage_receipt if event_source.get("classified_stage") else None,
                         input_timing={
                             **{name: float(visibility.get(name) or 0.0) for name in (
                                 "host_read_at", "event_read_started_at", "event_read_completed_at",
@@ -494,6 +515,7 @@ def _schedule_event_render(
                 context_revision=gate_decision.context_revision,
                 generation_id=stats_generation_id,
                 stats_scope_key=stats_scope_key,
+                use_stage_stats=use_stage_stats,
             )
             visibility["session_state"] = session_state
             _log_waiting_context_diagnostic(visibility, snapshot, context, model)
@@ -505,7 +527,9 @@ def _schedule_event_render(
                 model,
                 ready_frame=prepared.phase == "ready" and _snapshot_has_complete_ready_slots(snapshot),
             )
-            visibility["drawn_statistics"] = freeze_draw_statistics(prepared, model)
+            visibility["drawn_statistics"] = freeze_draw_statistics(
+                prepared, model, drawn_slots=(visibility.get("display_layout") or {}).get("stat_slots_drawn"),
+            )
             visibility["drawn_statistics"]["draw_completed_at"] = visibility.get("draw_completed_at")
             visibility["rendered_selection_key"] = current_selection_key
             visibility["render_semantic_key"] = semantic_key
@@ -542,6 +566,15 @@ def _schedule_event_render(
         except Exception:
             failure_count += 1
             visibility["consecutive_render_failures"] = failure_count
+            if event_slot_count(snapshot) == 4:
+                visibility.pop("prepared_shell_key", None)
+                visibility.pop("render_semantic_key", None)
+                visibility.pop("drawn_statistics", None)
+                try:
+                    hide_overlay_presentation(root, visibility)
+                except tk.TclError:
+                    logger.debug("撤下四槽失败画面时窗口不可用。", exc_info=True)
+                visibility["window_visible"] = False
             # 即使本 tick 在上下文、快照或 Tk 绘制阶段失败，也保留最小结构化
             # 会话结果。真机排查不应依赖“成功渲染过一次”这一前提。
             try:
@@ -725,23 +758,6 @@ def run_self_check() -> dict[str, Any]:
     from hextech.interfaces.overlay.host_self_check import run_self_check as _run_self_check
 
     return _run_self_check()
-
-
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Hextech game overlay host。")
-    parser.add_argument("--game-overlay", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--diagnostic", action="store_true", help="记录去重诊断日志，不绘制状态 UI。")
-    parser.add_argument("--self-check", action="store_true", help="执行无 GUI overlay 入口自检后退出。")
-    parser.add_argument("--presentation-smoke", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--acceptance-screenshot", type=Path, help=argparse.SUPPRESS)
-    parser.add_argument("--acceptance-width", type=int, default=1280, help=argparse.SUPPRESS)
-    parser.add_argument("--acceptance-height", type=int, default=720, help=argparse.SUPPRESS)
-    parser.add_argument(
-        "--acceptance-display-mode",
-        choices=("compact", "expanded"),
-        help=argparse.SUPPRESS,
-    )
-    return parser
 
 
 def main(argv: list[str] | None = None) -> int:

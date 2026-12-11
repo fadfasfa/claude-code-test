@@ -42,6 +42,22 @@ class HostInputSnapshot:
     first_event_read_completed_at: float = 0.0
 
 
+def record_input_timing(visibility: dict[str, Any], input_sample: HostInputSnapshot) -> None:
+    visibility["host_read_at"] = input_sample.host_read_at
+    visibility["input_sequence"] = input_sample.sequence
+    visibility["input_age_seconds"] = max(0.0, time.monotonic() - input_sample.observed_at) if input_sample.sequence else None
+    visibility["input_error"] = input_sample.error
+    visibility["event_read_started_at"] = input_sample.event_read_started_at
+    visibility["event_read_completed_at"] = input_sample.event_read_completed_at
+    visibility["context_requested_at"] = input_sample.context_requested_at
+    visibility["context_read_started_at"] = input_sample.context_read_started_at
+    visibility["context_read_completed_at"] = input_sample.context_read_completed_at
+    visibility["context_input_sequence"] = input_sample.context_sequence
+    visibility["context_input_error"] = input_sample.context_error
+    visibility["context_input_game_instance_id"] = input_sample.context_game_instance_id
+    visibility["context_input_age_seconds"] = input_sample.context_age_seconds
+
+
 def _unavailable(reason: str) -> HostInputSnapshot:
     return HostInputSnapshot(
         {"active": False, "visible": False, "slots": [], "source": {}, "error": reason},

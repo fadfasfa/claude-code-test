@@ -421,7 +421,7 @@ def test_process_frame_production_light_without_generations_still_binds_full_rea
         return event(1, ready=True)
 
     tracker = SimpleNamespace(
-        epoch=0, slots=[], begin_frame=lambda light: SimpleNamespace(event=light),
+        epoch=0, slots=[], begin_frame=lambda light: SimpleNamespace(event=light, pending_only=False),
         finish_frame=lambda ticket, raw: raw, pause=lambda reason: event(), update=lambda raw: raw,
     )
     sidecar = SimpleNamespace(

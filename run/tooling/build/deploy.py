@@ -1,8 +1,7 @@
 """Windows 稳定安装目录部署器。
 
-这个模块只由显式 ``--deploy`` 构建调用。它不负责生成发布包，也不读取统计正文、
-报告或用户配置；职责是关闭目标安装中的进程、校验候选目录并把它切换到稳定的
-``HextechCompanion`` 路径。目录切换失败时恢复上一版本和部署前 cohort 指针。
+这个模块只由显式 ``--deploy`` 构建调用。关闭目标安装中的进程，校验并切换稳定
+``HextechCompanion`` 目录，采用包中较新的已验证 v4 数据。失败时恢复上一版本和部署前数据指针。
 """
 
 from __future__ import annotations
@@ -23,7 +22,7 @@ import psutil
 from filelock import FileLock, Timeout
 
 from hextech.modules.data.generation import DataSnapshotClient
-from hextech.modules.data.generation.release_store import closure
+from hextech.modules.data.generation.release_store import checked_file, closure
 from hextech.modules.data.generation.validation import SnapshotValidationError
 from hextech.modules.vision.diagnostic_settings import (
     RoiDumpMode,
@@ -31,6 +30,7 @@ from hextech.modules.vision.diagnostic_settings import (
     set_roi_dump_mode,
 )
 from tooling.build.manifest import BUNDLE_MANIFEST_SCHEMA_VERSION, RUNTIME_CONTRACT_VERSIONS
+from tooling.build.deploy_cohort import adopt_verified_bundle_roles, role_timestamp
 from tooling.build.deploy_lineage import validated_launch_generation, validated_game_stats_generation
 
 
@@ -509,6 +509,7 @@ def update_shortcut(shortcut_path: Path, target_exe: Path) -> Path:
         shell = win32com.client.Dispatch("WScript.Shell")
         shortcut = shell.CreateShortcut(str(shortcut_path))
         shortcut.TargetPath = str(target_exe)
+        shortcut.Arguments = ""
         shortcut.WorkingDirectory = str(target_exe.parent)
         shortcut.IconLocation = f"{target_exe},0"
         shortcut.Save()
@@ -549,14 +550,16 @@ def _snapshot_runtime_cohort_state(root: Path | None = None) -> tuple[_RuntimeSt
     runtime_root = (root or _packaged_var_dir()).resolve()
     snapshots: list[_RuntimeStateFileSnapshot] = []
     for relative in RUNTIME_COHORT_STATE_FILES:
-        path = (runtime_root / relative).resolve()
-        if runtime_root not in path.parents:
-            raise DeploymentError(f"运行态 cohort 备份路径越界：{relative}")
+        path = runtime_root / relative
         try:
-            snapshots.append(_RuntimeStateFileSnapshot(path=path, existed=True, content=path.read_bytes()))
+            path.lstat()
+            content = checked_file(runtime_root, relative).read_bytes()
+            snapshots.append(_RuntimeStateFileSnapshot(path=path, existed=True, content=content))
         except FileNotFoundError:
+            if path.resolve() != path:
+                raise DeploymentError(f"运行态 cohort 备份路径发生重解析：{relative}")
             snapshots.append(_RuntimeStateFileSnapshot(path=path, existed=False, content=b""))
-        except OSError as exc:
+        except (OSError, SnapshotValidationError) as exc:
             raise DeploymentError(f"运行态 cohort 指针无法备份：{relative}: {exc}") from exc
     return tuple(snapshots)
 
@@ -568,6 +571,11 @@ def _restore_runtime_cohort_state(snapshots: tuple[_RuntimeStateFileSnapshot, ..
         if not snapshot.existed:
             snapshot.path.unlink(missing_ok=True)
             continue
+        try:
+            if snapshot.path.read_bytes() == snapshot.content:
+                continue
+        except FileNotFoundError:
+            pass
         snapshot.path.parent.mkdir(parents=True, exist_ok=True)
         temporary = snapshot.path.with_name(f".{snapshot.path.name}.deploy-restore-{os.getpid()}")
         try:
@@ -585,7 +593,6 @@ def _expected_cohort(source_manifest: dict[str, object], *, seed_runtime: Path |
 def _resolve_runtime_cohort_expected(root: Path, expected: dict[str, object], *, validation_cache=None) -> tuple[dict[str, object], list[str]]:
     """Validate each role independently, preserving fully proven newer runtime state."""
     try:
-        from hextech.modules.data.generation.release_store import checked_file
         from tooling.build.recognition_contract import recognition_catalog_view
         baseline_root = Path(str(expected.get("_seed_runtime") or root))
         baseline = DataSnapshotClient(baseline_root / "snapshots").open_generation(str(expected["generation_id"]))
@@ -601,16 +608,11 @@ def _resolve_runtime_cohort_expected(root: Path, expected: dict[str, object], *,
         view = DataSnapshotClient(root / "snapshots").open_view()
         actual_statistics_catalog, *_ = closure(root, view.manifest)
         actual_recognition = recognition_catalog_view(root)
-        def timestamp(value):
-            result = datetime.fromisoformat(value.replace("Z", "+00:00"))
-            if result.tzinfo is None:
-                raise ValueError("role timestamp requires timezone")
-            return result
-        if timestamp(view.manifest.created_at) < timestamp(baseline.manifest.created_at):
+        if role_timestamp(view.manifest.created_at) < role_timestamp(baseline.manifest.created_at):
             raise ValueError("runtime statistics release predates bundle seed")
-        if timestamp(actual_statistics_catalog.manifest.created_at) < timestamp(baseline_catalog.manifest.created_at):
+        if role_timestamp(actual_statistics_catalog.manifest.created_at) < role_timestamp(baseline_catalog.manifest.created_at):
             raise ValueError("runtime statistics Catalog predates bundle seed")
-        if timestamp(actual_recognition.manifest.created_at) < timestamp(baseline_recognition.manifest.created_at):
+        if role_timestamp(actual_recognition.manifest.created_at) < role_timestamp(baseline_recognition.manifest.created_at):
             raise ValueError("runtime recognition Catalog predates bundle seed")
         from tooling.build.cohort_seed import collect_cohort_seed
         actual = collect_cohort_seed(root / "snapshots").metadata
@@ -1040,9 +1042,16 @@ def deploy_release(
                     assert diagnostic_snapshot is not None
                     set_roi_dump_mode(roi_dump_mode, path=diagnostic_snapshot.path)
                     _deployment_step(f"Overlay ROI 诊断模式已设置为：{roi_dump_mode}")
+                if expected_cohort is not None:
+                    stats_changed, recognition_changed = adopt_verified_bundle_roles(
+                        target / "_internal/resources/seeds/runtime.v4", _packaged_var_dir(),
+                    )
+                    if stats_changed or recognition_changed:
+                        _deployment_step(f"v4 数据已采用 statistics={stats_changed} recognition={recognition_changed}")
                 launch_started_at = time.time()
-                _start_install(target / APP_EXE_NAME)
-                _deployment_step(f"已请求从稳定目录启动：{target / APP_EXE_NAME}")
+                launch_entry = resolved_shortcut if os.name == "nt" and resolved_shortcut else target / APP_EXE_NAME
+                _start_install(launch_entry)
+                _deployment_step(f"已请求从正式入口启动：{launch_entry}")
                 verified_process_ids = verify_deployment(
                     target / APP_EXE_NAME,
                     expected_build_id=expected_build_id,

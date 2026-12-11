@@ -153,37 +153,11 @@ class DesktopViewMixin(DesktopForegroundLayerMixin):
         if created_ts > 0:
             self._data_created_ts = created_ts
         champions = snapshot_view.get_champions()
+        self._ranking_patch = snapshot_view.ranking_patch()
+        self._roster_summary = self._snapshot_client.recognition_roster_summary()
         if not champions:
             return _empty_champions()
         return champions
-
-    def _snapshot_watch_loop(self) -> None:
-        """监视 DataService 原子指针，首代或新代发布后刷新桌面列表。"""
-
-        while not self.stop_event.wait(1.0):
-            refresh_status_poll = getattr(self, "_poll_data_refresh_status_once", None)
-            if callable(refresh_status_poll):
-                refresh_status_poll()
-            if self._snapshot_client is None:
-                continue
-            status = self._snapshot_client.status()
-            generation_id = str(status.get("generation_id") or "")
-            if not generation_id or generation_id == self._snapshot_generation_id:
-                continue
-            new_champions = self.load_data()
-            if not new_champions:
-                continue
-            with self._champions_lock:
-                self.champions = new_champions
-
-            def refresh_ui() -> None:
-                # 指针变化只负责重新载入；是否真的有业务/Catalog 变化以及来源
-                # 可用性，必须由 DataService refresh_status 的权威结果解释。
-                logger.info("已载入 DataService generation %s", generation_id)
-                self.update_ui(self.current_candidate_groups)
-
-            self._run_on_ui_thread(refresh_ui)
-
 
     def lcu_polling_loop(self):
         ui_runtime.lcu_polling_loop(self)

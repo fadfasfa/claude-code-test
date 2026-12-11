@@ -1,7 +1,7 @@
 """游戏内 overlay 本地事件通道。
 
 本模块只定义本机 JSON 文件事件的读写与规范化。它不截图、不识别、不抓取远端，
-用于把后续 Vision 或手工探针产生的三槽位结果送进 overlay host。
+用于把 Vision 或手工探针产生的选择结果送进 overlay host。
 
 调用方: display.desktop.service_manager、overlay.data_source、overlay.lifecycle; 关键依赖: overlay.hints、overlay.runtime_paths、support.atomic_io。
 """
@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -22,6 +23,8 @@ from hextech.modules.session.build_identity import current_build_id
 SCHEMA_VERSION = 3
 ACCEPTED_SCHEMA_VERSIONS = {1, 2, 3}
 SLOT_COUNT = 3
+MAX_SLOT_COUNT = 4
+FOUR_CARD_LAYOUT_ID = "four-card-observed"
 # sidecar 默认每 1s 写一次 heartbeat；2.5 个 heartbeat 后才判旧事件，host 侧
 # 还会额外做短暂 stale hold，避免单次 I/O 抖动直接让 overlay 闪烁。
 EVENT_HEARTBEAT_SECONDS = 1.0
@@ -76,6 +79,62 @@ _SELECTION_TYPE_ALIASES = {
 OVERLAY_EVENT_FILE = Path(overlay_runtime_state_path("game_overlay_slots.v1.json"))
 
 
+def event_slot_count(event: Mapping[str, Any]) -> int:
+    """旧事件缺字段时仍使用三槽；无效声明返回 0。"""
+    count = event.get("slot_count", SLOT_COUNT)
+    return count if type(count) is int and count in (SLOT_COUNT, MAX_SLOT_COUNT) else 0
+
+
+def observed_slot_panels(source: Mapping[str, Any]) -> tuple[tuple[float, float, float, float], ...]:
+    """校验实际客户区中已经定位的四个卡面，坐标从左到右排列。"""
+    raw = source.get("slot_panels")
+    if source.get("layout_id") != FOUR_CARD_LAYOUT_ID or not isinstance(raw, (list, tuple)) or len(raw) != MAX_SLOT_COUNT:
+        return ()
+    panels: list[tuple[float, float, float, float]] = []
+    previous_right = 0.0
+    for box in raw:
+        if not isinstance(box, (list, tuple)) or len(box) != 4:
+            return ()
+        if any(type(value) not in (int, float) or not 0 <= value <= 1 for value in box):
+            return ()
+        left, top, right, bottom = map(float, box)
+        if not (previous_right <= left < right and top < bottom):
+            return ()
+        panels.append((left, top, right, bottom))
+        previous_right = right
+    return tuple(panels)
+
+
+def _event_layout_error(event: Mapping[str, Any]) -> str:
+    count = event_slot_count(event)
+    raw = event.get("slots")
+    source = event.get("source") if isinstance(event.get("source"), Mapping) else {}
+    if not count or (isinstance(raw, list) and len(raw) > count):
+        return "slot_count_invalid"
+    if bool(event.get("active")) or source.get("selection_window_active"):
+        if count == MAX_SLOT_COUNT and not observed_slot_panels(source):
+            return "selection_layout_unverified"
+        if count == SLOT_COUNT and source.get("layout_id") == FOUR_CARD_LAYOUT_ID:
+            return "slot_count_invalid"
+    return ""
+
+
+def _normalize_slots(raw: list[Any], count: int, *, hint_cache: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+    normalized = []
+    for index in range(count):
+        item = raw[index] if index < len(raw) and isinstance(raw[index], Mapping) else None
+        if item is not None and count == MAX_SLOT_COUNT:
+            # 四槽契约以从左至右的位置编号，拒绝重复或挪用其他槽的记录。
+            raw_index = item.get("slot", index)
+            if type(raw_index) is not int or raw_index != index:
+                item = None
+        slot = normalize_overlay_slot(item, index, hint_cache=hint_cache)
+        if slot["slot"] >= count:
+            slot["slot"] = index
+        normalized.append(slot)
+    return normalized
+
+
 def _clean_text(value: Any, *, limit: int = 160) -> str:
     text = " ".join(str(value or "").split()).strip()
     return text[:limit]
@@ -91,7 +150,7 @@ def _coerce_slot_index(value: Any, fallback: int) -> int:
         index = int(value)
     except (TypeError, ValueError):
         return fallback
-    return index if 0 <= index < SLOT_COUNT else fallback
+    return index if 0 <= index < MAX_SLOT_COUNT else fallback
 
 
 def _empty_slot(index: int, *, state: str = "empty") -> dict[str, Any]:
@@ -346,15 +405,13 @@ def build_overlay_event(
     selection_type: str = "hextech",
     active: bool = True,
     hint_cache: Mapping[str, Any] | None = None,
+    slot_count: int = SLOT_COUNT,
 ) -> dict[str, Any]:
-    """构造三槽位 overlay 事件；v3 每个槽位携带数据代与身份诊断。"""
+    """构造按显示槽数规范化的 overlay 事件。"""
 
-    normalized_slots = [
-        normalize_overlay_slot(raw_slot, index, hint_cache=hint_cache)
-        for index, raw_slot in enumerate(list(slots)[:SLOT_COUNT])
-    ]
-    while len(normalized_slots) < SLOT_COUNT:
-        normalized_slots.append(_empty_slot(len(normalized_slots)))
+    if type(slot_count) is not int or slot_count not in (SLOT_COUNT, MAX_SLOT_COUNT):
+        raise ValueError("slot_count_invalid")
+    normalized_slots = _normalize_slots(list(slots), slot_count, hint_cache=hint_cache)
 
     generated_at = time.time()
     return {
@@ -365,6 +422,7 @@ def build_overlay_event(
         "source": {"tag": _clean_text(source_tag, limit=48) or "local", "kind": "overlay_event"},
         "active": bool(active),
         "selection_type": normalize_selection_type(selection_type),
+        "slot_count": slot_count,
         "slots": normalized_slots,
     }
 
@@ -391,13 +449,16 @@ def _resolve_event_error(event_payload: Mapping[str, Any], *, now: float | None 
         return "schema_mismatch"
     if not isinstance(event_payload.get("slots"), list):
         return "event_missing"
+    layout_error = _event_layout_error(event_payload)
+    if layout_error:
+        return layout_error
     if bool(event_payload.get("active")) and not normalize_selection_type(event_payload.get("selection_type")):
         return "selection_type_unknown"
     try:
         generated_at = float(event_payload.get("generated_at") or 0.0)
     except (TypeError, ValueError):
         return "event_missing"
-    if generated_at <= 0:
+    if not math.isfinite(generated_at) or generated_at <= 0:
         return "event_missing"
     if ((now if now is not None else time.time()) - generated_at) > EVENT_MAX_AGE_SECONDS:
         return "event_expired"
@@ -422,25 +483,24 @@ def read_overlay_event(path: str | Path | None = None) -> dict[str, Any]:
         error = "schema_mismatch"
     selection_type = normalize_selection_type(payload.get("selection_type"))
     raw_slots = payload.get("slots") if isinstance(payload.get("slots"), list) else []
-    normalized_slots = [
-        normalize_overlay_slot(raw_slot if isinstance(raw_slot, Mapping) else None, index)
-        for index, raw_slot in enumerate(raw_slots[:SLOT_COUNT])
-    ]
-    while len(normalized_slots) < SLOT_COUNT:
-        normalized_slots.append(_empty_slot(len(normalized_slots)))
+    slot_count = event_slot_count(payload)
+    normalized_slots = _normalize_slots(raw_slots, slot_count)
+    source = payload.get("source") if isinstance(payload.get("source"), Mapping) else {}
+    bad_layout = error in {"slot_count_invalid", "selection_layout_unverified"}
 
     return {
         "schema_version": payload.get("schema_version", 0),
         "ok": not error,
         "error": error,
         "visible": _event_visible(payload, error),
-        "active": bool(payload.get("active")),
+        "active": bool(payload.get("active")) and not bad_layout,
         "selection_type": selection_type,
+        "slot_count": slot_count,
         "selection_label": SELECTION_TYPE_LABELS.get(selection_type, ""),
         "generated_at": payload.get("generated_at", 0.0),
         "build_id": _clean_text(payload.get("build_id"), limit=128),
         "timing": dict(payload.get("timing")) if isinstance(payload.get("timing"), Mapping) else {},
-        "source": payload.get("source", {}),
+        "source": {**source, "selection_window_active": False} if bad_layout else source,
         "slots": normalized_slots,
         "_acceptance_rules": [
             _clean_text(item, limit=80)
@@ -448,7 +508,7 @@ def read_overlay_event(path: str | Path | None = None) -> dict[str, Any]:
                 payload.get("_acceptance_rules")
                 if isinstance(payload.get("_acceptance_rules"), list)
                 else []
-            )[:SLOT_COUNT]
+            )[:slot_count]
         ],
     }
 
@@ -459,12 +519,15 @@ def write_overlay_event(event_payload: Mapping[str, Any], path: str | Path | Non
     target = Path(path) if path is not None else OVERLAY_EVENT_FILE
     payload = dict(event_payload)
     raw_slots = payload.get("slots") if isinstance(payload.get("slots"), list) else []
-    payload["slots"] = [
-        normalize_overlay_slot(item if isinstance(item, Mapping) else None, index)
-        for index, item in enumerate(raw_slots[:SLOT_COUNT])
-    ]
-    while len(payload["slots"]) < SLOT_COUNT:
-        payload["slots"].append(_empty_slot(len(payload["slots"])))
+    error = _event_layout_error(payload)
+    if error:
+        payload["error"] = error
+        payload["active"] = False
+        source = payload.get("source")
+        payload["source"] = {**(source if isinstance(source, Mapping) else {}), "selection_window_active": False}
+    slot_count = event_slot_count(payload)
+    payload["slot_count"] = slot_count
+    payload["slots"] = _normalize_slots(raw_slots if slot_count else [], slot_count)
     payload["schema_version"] = SCHEMA_VERSION
     timing = payload.get("timing") if isinstance(payload.get("timing"), Mapping) else {}
     written_at = time.time()

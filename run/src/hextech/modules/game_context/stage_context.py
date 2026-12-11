@@ -155,6 +155,17 @@ def resolve_stage_context(
     )
 
 
+def may_use_stage_stats(event: Mapping[str, Any], completed_selection_count: int | None) -> bool:
+    """旧三槽事件没有 selection_kind；已知的特殊选择及第五轮没有普通阶段统计。"""
+    source = event.get("source")
+    source = source if isinstance(source, Mapping) else {}
+    return (
+        event.get("selection_type", "hextech") == "hextech"
+        and source.get("selection_kind", "regular_augment") == "regular_augment"
+        and (completed_selection_count is None or completed_selection_count < 4)
+    )
+
+
 class SelectionCompletionTracker:
     """只统计 Vision 明确确认结束的 epoch；重掷和场景误消失都不计数。"""
 
@@ -203,7 +214,10 @@ class SelectionCompletionTracker:
             epoch = 0
         if observed_game and raw_epoch is not None and epoch == 0:
             self._baseline_observed = True
-        if source.get("selection_confirmed") is not True:
+        if (source.get("selection_confirmed") is not True
+                or event.get("selection_type") != "hextech"
+                or not may_use_stage_stats(event, self.completed_count)
+                or source.get("transition_kind") == "reroll"):
             return self.completed_count
         if epoch <= 0:
             return self.completed_count
@@ -227,6 +241,7 @@ __all__ = [
     "SelectionCompletionTracker",
     "StageContextV1",
     "coerce_player_level",
+    "may_use_stage_stats",
     "resolve_stage_context",
     "stage_from_completed_selections",
     "stage_from_level",

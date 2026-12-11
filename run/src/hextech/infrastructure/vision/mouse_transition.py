@@ -8,6 +8,7 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
+from hextech.modules.vision.events import FOUR_CARD_LAYOUT_ID, observed_slot_panels
 from hextech.modules.vision.layout import (
     LayoutTransform,
     apply_transform,
@@ -23,6 +24,35 @@ from hextech.modules.vision.window import (
 MOUSE_POLL_SECONDS = 0.01
 MOUSE_EVENT_MAX_AGE_SECONDS = 0.75
 MOUSE_EVENT_CAPACITY = 32
+
+
+def _slot_interaction_hits(client_rect, frame_size, source, cursor):
+    panels = observed_slot_panels(source)
+    if source.get("reason") == "selection_layout_unverified" or (
+        source.get("layout_id") == FOUR_CARD_LAYOUT_ID and not panels
+    ):
+        return []
+    raw_transform = source.get("layout_transform") if isinstance(source.get("layout_transform"), Mapping) else {}
+    try:
+        transform = LayoutTransform(
+            dx_ratio=float(raw_transform.get("dx_ratio") or 0.0),
+            dy_ratio=float(raw_transform.get("dy_ratio") or 0.0),
+            scale=float(raw_transform.get("scale") or 1.0),
+        ) if not panels else LayoutTransform()
+    except (TypeError, ValueError):
+        transform = LayoutTransform()
+    return [
+        (index, "card" if box_index == 0 else "reroll")
+        for index, boxes in enumerate(pick_slot_interaction_boxes(frame_size, observed_panels=panels))
+        for box_index, box in enumerate(boxes)
+        if cursor_in_client_boxes(client_rect, [apply_transform(box, frame_size, transform)], cursor_position=cursor)
+    ]
+
+
+def current_slot_interaction(client_rect, frame_size, source):
+    cursor = get_cursor_screen_position()
+    hits = _slot_interaction_hits(client_rect, frame_size, source, cursor) if cursor is not None else []
+    return hits[0] if len(hits) == 1 else None
 
 
 @dataclass(frozen=True)
@@ -160,19 +190,6 @@ class MouseTransitionObserver:
         now: float | None = None,
     ) -> dict[str, Any] | None:
         observed_now = self._clock() if now is None else float(now)
-        raw_transform = source.get("layout_transform") if isinstance(source.get("layout_transform"), Mapping) else {}
-        try:
-            transform = LayoutTransform(
-                dx_ratio=float(raw_transform.get("dx_ratio") or 0.0),
-                dy_ratio=float(raw_transform.get("dy_ratio") or 0.0),
-                scale=float(raw_transform.get("scale") or 1.0),
-            )
-        except (TypeError, ValueError):
-            transform = LayoutTransform()
-        slot_boxes = [
-            [apply_transform(box, frame_size, transform) for box in boxes]
-            for boxes in pick_slot_interaction_boxes(frame_size)
-        ]
         with self._lock:
             while self._events and observed_now - self._events[0].observed_at > MOUSE_EVENT_MAX_AGE_SECONDS:
                 self._events.popleft()
@@ -187,12 +204,7 @@ class MouseTransitionObserver:
                     self._drops["identity_mismatch"] += 1
                     self._stale_drop_count += 1
                     continue
-                hits = [
-                    (index, "card" if box_index == 0 else "reroll")
-                    for index, boxes in enumerate(slot_boxes[:3])
-                    for box_index, box in enumerate(boxes)
-                    if cursor_in_client_boxes(client_rect, [box], cursor_position=event.cursor)
-                ]
+                hits = _slot_interaction_hits(client_rect, frame_size, source, event.cursor)
                 if len(hits) != 1:
                     self._outside_slot_count += 1
                     continue

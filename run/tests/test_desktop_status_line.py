@@ -489,8 +489,9 @@ def test_snapshot_generation_watch_reloads_without_inventing_refresh_copy():
     view = SimpleNamespace(
         status=lambda: {"generation_id": "generation-new", "created_at": "2026-09-15T00:00:00Z"},
         get_champions=lambda: [{"id": "1", "name": "测试英雄"}],
+        ranking_patch=lambda: "16.22",
     )
-    client = SimpleNamespace(status=view.status, open_view=lambda: view)
+    client = SimpleNamespace(status=view.status, open_view=lambda: view, recognition_roster_summary=lambda: (239, "a" * 64))
     ui = object.__new__(HextechUI)
     ui.stop_event = StopAfterOne()
     ui._snapshot_client = client
@@ -500,6 +501,8 @@ def test_snapshot_generation_watch_reloads_without_inventing_refresh_copy():
     ui.champions = []
     ui.current_candidate_groups = {}
     ui._data_created_ts = 0.0
+    ui._roster_summary = None
+    ui._ranking_patch = ""
     rendered = []
     ui._run_on_ui_thread = lambda callback: callback() or True
     ui.update_ui = lambda groups: rendered.append(groups)
@@ -508,5 +511,7 @@ def test_snapshot_generation_watch_reloads_without_inventing_refresh_copy():
     ui._snapshot_watch_loop()
 
     assert ui._snapshot_generation_id == "generation-new"
+    assert ui._ranking_patch == "16.22"
+    assert ui._roster_summary == (239, "a" * 64)
     assert ui.champions == [{"id": "1", "name": "测试英雄"}]
     assert rendered == [{}]

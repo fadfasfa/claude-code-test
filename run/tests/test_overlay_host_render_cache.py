@@ -78,6 +78,62 @@ def test_initial_placeholder_canvas_uses_bound_physical_client_rect():
         canvas_viewport(canvas, {}, target_rect=(0, 0, 0, 1440))
 
 
+def test_fourth_slot_replacement_clears_only_its_stale_presentation():
+    from hextech.interfaces.overlay.host_data_preparation import preparation_key
+    from hextech.interfaces.overlay.host_render_state import SlotRenderCache
+
+    event = _snapshot()
+    event["slot_count"] = 4
+    event["slots"].append({**event["slots"][-1], "augment_id": "4", "name": "第四张"})
+    model = _model()
+    for field in ("stats", "synergies"):
+        model[field].append({**model[field][-1], "slot": 3})
+    cache = SlotRenderCache()
+    args = dict(current_selection_key=("session-1", 1), context_revision=1, generation_id="g")
+    assert len(cache.merge(event, model, **args)["stats"]) == 4
+    first_key = preparation_key(event, {}, 0)
+    event["slots"][3] = {"state": "detecting", "slot_generation": 2}
+
+    assert preparation_key(event, {}, 0) != first_key
+    shell = cache.build_shell(event, current_selection_key=args["current_selection_key"])
+    assert shell["stats"][:3] == model["stats"][:3]
+    assert shell["stats"][3]["status_code"] == "DETECTING"
+    assert [row["slot"] for row in shell["synergies"]] == [0, 1, 2]
+    merged = cache.merge(event, model, **args)
+    assert merged["stats"][3]["status_code"] == "DETECTING"
+    assert merged["stats"][:3] == model["stats"][:3]
+
+
+def test_four_slot_visibility_requires_current_window_and_complete_ready_set():
+    from hextech.interfaces.overlay.display_contract import trusted_slot_layout
+    from hextech.interfaces.overlay.host_visibility import (
+        _snapshot_has_complete_ready_slots, _snapshot_ready_slot_count, decide_visibility,
+    )
+    from hextech.interfaces.overlay.session_adapter import vision_selection_from_runtime
+
+    event = _snapshot()
+    event["slot_count"] = 4
+    event["source"].update(
+        layout_id="four-card-observed", window_hwnd=42, client_rect=[0, 0, 1920, 1080], ready_slots=4,
+        slot_panels=[[.08, .27, .25, .81], [.30, .28, .48, .82], [.52, .27, .70, .81], [.74, .29, .92, .83]],
+    )
+    assert trusted_slot_layout(event, 42, (-1920, 0, 0, 1080))
+    assert not trusted_slot_layout(event, 43, (-1920, 0, 0, 1080))
+    assert not trusted_slot_layout(event, 42, (0, 0, 2560, 1440))
+    assert _snapshot_ready_slot_count(event) == 3
+    assert not _snapshot_has_complete_ready_slots(event)
+    assert vision_selection_from_runtime(event).slots[3].state.value == "detecting"
+    args = dict(user_enabled=True, event_visible=True, game_foreground=True, content_ready=False,
+                selection_window_active=True, game_hwnd=42, game_rect=(0, 0, 1920, 1080),
+                game_renderable=True, slot_count=4, ready_slots=3)
+    assert decide_visibility(**args) == (True, "visible_partial")
+    assert decide_visibility(**args, layout_trusted=False) == (False, "slot_layout_unavailable")
+    event["slots"].append({**event["slots"][-1], "augment_id": "4", "name": "第四张"})
+    assert _snapshot_has_complete_ready_slots(event)
+    event["source"]["slot_panels"][3] = [.53, .29, .92, .83]
+    assert not trusted_slot_layout(event, 42, (0, 0, 1920, 1080))
+
+
 def test_first_frame_rejects_invalid_stat_geometry_instead_of_shrinking_to_eight_pixels():
     from hextech.interfaces.overlay.canvas_renderer import resolve_overlay_layout
 

@@ -16,6 +16,7 @@ from pathlib import Path
 from threading import Condition, Thread
 from typing import Any
 
+from hextech.modules.vision.events import event_slot_count
 
 TraceWriter = Callable[[Mapping[str, Any], Path], object]
 TimelineWriter = Callable[[Mapping[str, Any], Path], object]
@@ -85,7 +86,7 @@ class VisionDiagnosticWriter:
             str(bool(event.get("active"))),
             *(
                 f"{slot.get('state') or ''}:{slot.get('augment_id') or ''}"
-                for slot in slots[:3]
+                for slot in slots[:event_slot_count(event)]
                 if isinstance(slot, Mapping)
             ),
         )

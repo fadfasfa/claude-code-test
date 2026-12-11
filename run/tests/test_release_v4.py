@@ -50,6 +50,48 @@ def test_ranking_and_identity_queries_never_read_hero_artifacts(tmp_path, monkey
     assert len(view._payloads._hero_cache) <= 2
 
 
+@pytest.mark.parametrize("optional_state", ["ready", "damaged", "malformed_v2"])
+def test_published_mayhem_without_apex_keeps_identity_and_statistics(tmp_path, monkeypatch, optional_state):
+    from hextech.contracts import SourceProvenance
+    from hextech.infrastructure.sources.mayhem import publisher
+    from hextech.modules.acquisition.mayhem.merge import merge_mayhem_payloads
+
+    manifest = make_release(tmp_path, monkeypatch)
+    catalog, _, _, _ = closure(tmp_path, manifest)
+    monkeypatch.setattr(publisher, "load_active_catalog", lambda: catalog)
+    raw = {"items": [{"champion_id": "1", "augment_names": ["强化一"], "body": "联动说明"}]}
+    normalized = merge_mayhem_payloads(apex_payload={}, mayhem_payload=raw,
+        manifest_payload=[{"name": "强化一"}], core_payload={"1": {"name": "英雄一"}})["normalized_items"]
+    path, run = publisher.publish_mayhem_run(
+        {"schema_version": 2, "items": raw["items"] if optional_state == "malformed_v2" else normalized},
+        run_id="mayhem-fixture",
+        started_at=manifest.created_at,
+        report={"raw_items": 1, "total": 1, "selected": 1, "pagination_complete": True},
+    )
+    artifact = run.artifact
+    assert artifact is not None
+    mayhem = SourceProvenance(
+        "mayhem", run.run_id, catalog.generation_id, artifact.role, artifact.sha256,
+        artifact.record_count, sha256_file(Path(path).parent / "manifest.json"), artifact.content_schema_version,
+    )
+    DataSnapshotPublisher(tmp_path / "snapshots").publish(
+        source_files=(*manifest.source_files, mayhem),
+        components=manifest.components, source_status=manifest.source_status,
+        health=manifest.health, degraded_sources=("apex",),
+    )
+    view = DataSnapshotClient(tmp_path / "snapshots").open_view()
+    if optional_state == "damaged":
+        Path(path).write_bytes(b"damaged")
+    assert view.resolve_augment("强化一")["canonical_id"] == "1001"
+    assert view.get_combo_stats("1", "1001")["winrate"] == 0.55
+    if optional_state == "ready":
+        assert view.get_synergy_data()["1"]["synergy_items"][0]["content"] == "联动说明"
+        assert view.get_overlay_hints()["hints"]["1001"]["synergies"][0]["source"] == "arammayhem"
+    else:
+        assert view.get_synergy_data() == {}
+        assert view.get_overlay_hints()["hints"]["1001"]["synergies"] == []
+
+
 def test_corrupt_selected_child_is_rejected_without_mixing_other_data(tmp_path, monkeypatch):
     root = tmp_path / "runtime"
     manifest = make_release(root, monkeypatch)
@@ -154,6 +196,21 @@ def test_migration_rejects_dotdot_target_inside_source_without_writing(tmp_path,
         convert_current_v3(source, tmp_path / "alias" / ".." / "source" / "converted")
     assert {p.relative_to(source): p.read_bytes() for p in source.rglob("*") if p.is_file()} == before
     assert not (source / "converted").exists()
+
+
+def test_desktop_roster_summary_and_ranking_patch_use_separate_adopted_facts(tmp_path, monkeypatch):
+    from support.v4_release import _publish_independent_recognition_catalog
+    from hextech.modules.data.generation.release_store import read_head
+
+    make_release(tmp_path, monkeypatch)
+    client = DataSnapshotClient(tmp_path / "snapshots")
+    original = client.open_view()
+    _publish_independent_recognition_catalog(tmp_path)
+    pointer = read_head(client.root)["recognition_catalog"]
+    descriptor = tmp_path / "catalog/generations" / pointer["catalog_generation_id"] / "augment_identities.v2.json"
+    assert client.recognition_roster_summary() == (1, sha256_file(descriptor))
+    assert client.open_view().manifest.generation_id == original.manifest.generation_id
+    assert original.ranking_patch() == "16.15"
 
 
 def test_catalog_check_clock_never_rotates_verified_previous_identity(tmp_path, monkeypatch):

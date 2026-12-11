@@ -7,7 +7,16 @@ from types import SimpleNamespace
 import pytest
 
 
-def _report():
+def _report(*, changes: bool = False):
+    from hextech.interfaces.desktop.foreground_audit import CHECKPOINT_PHASES, DesktopForegroundAudit
+
+    audit = DesktopForegroundAudit()
+    for index, phase in enumerate(CHECKPOINT_PHASES):
+        hwnd, pid = (25, audit.pid + 3) if changes and index >= 5 else (12, audit.pid + 1)
+        audit.record(hwnd, pid, phase=phase)
+    if changes:
+        audit.record(25, audit.pid + 3)
+    foreground = audit.summary()
     return {
         "state": "ok", "build_id": "build-fixture", "runtime_contract": "desktop-independent-panel-v1",
         "footprint_marker": "hextech-desktop-presentation-smoke-v1", "no_external_owner": True,
@@ -19,8 +28,9 @@ def _report():
         "layer": {"native_owner": 0, "independent_window": True, "desired_topmost": True,
                   "actual_topmost": True, "client_foreground": True},
         "blockers": [{"topmost": False, "panel_above": True}, {"topmost": True, "panel_above": True}],
-        "hide_ms": 4.2, "first_show_ms": 80, "foreground_unchanged": True, "resources_closed": True,
-        "fixture": {"kind": "self_owned_RCLIENT_like", "real_league_acceptance": False},
+        "hide_ms": 4.2, "first_show_ms": 80, "foreground_unchanged": foreground["foreground_unchanged"],
+        "foreground_audit": foreground, "resources_closed": True,
+        "fixture": {"kind": "self_owned_RCLIENT_like", "real_league_acceptance": False, "process_id": audit.pid},
         "footprint": dict.fromkeys(("network_requests", "service_processes", "avatar_cache_writes",
                                    "screenshots_saved", "external_window_mutations"), 0),
     }
@@ -42,6 +52,44 @@ def test_report_gate_rejects_each_incomplete_or_wrong_contract(key, value):
     payload[key] = value
     with pytest.raises(SmokeFailure, match="Desktop presentation smoke"):
         _validate_desktop_presentation_report(payload, expected_build="build-fixture")
+
+
+def test_external_foreground_change_qualifies_but_own_activation_does_not():
+    from tooling.acceptance.smoke_packaged_startup import SmokeFailure, _validate_desktop_presentation_report
+
+    payload = _report(changes=True)
+    assert payload["foreground_unchanged"] is False
+    assert payload["foreground_audit"]["external_foreground_changed"] is True
+    _validate_desktop_presentation_report(payload, expected_build="build-fixture")
+    payload["foreground_audit"]["transitions"][0]["pid"] = payload["fixture"]["process_id"]
+    with pytest.raises(SmokeFailure, match="foreground"):
+        _validate_desktop_presentation_report(payload, expected_build="build-fixture")
+
+
+@pytest.mark.parametrize("phase", ["", "panel_mapped"])
+def test_transient_foreground_entry_of_owned_panel_or_fixture_fails(phase):
+    from hextech.interfaces.desktop.foreground_audit import DesktopForegroundAudit
+
+    audit = DesktopForegroundAudit()
+    audit.own(29)
+    audit.record(12, audit.pid + 1, phase="before_fixture")
+    # Queued WinEvent can arrive after the HWND is destroyed and its process no longer queryable.
+    audit.record(29, 0, phase=phase)
+    audit.record(12, audit.pid + 1, phase="after_teardown")
+    report = audit.summary()
+    assert report["verified"] is False
+    assert report["owned_foreground_count"] == 1
+    assert report["first_owned_foreground"]["hwnd"] == 29
+
+
+def test_persistent_foreground_loss_is_unqualified():
+    from hextech.interfaces.desktop.foreground_audit import DesktopForegroundAudit
+
+    audit = DesktopForegroundAudit()
+    audit.record(12, audit.pid + 1, phase="before_fixture")
+    audit.record(0, 0, phase="after_teardown")
+    result = audit.summary()
+    assert result["foreground_lost"] and not result["verified"]
 
 
 def test_report_gate_rejects_equal_but_incorrect_black_pixels():

@@ -53,6 +53,77 @@ def test_timeout_does_not_freeze_old_stage_or_all_stats():
     assert result.reason == "stage_unconfirmed" and result.stage is None and result.scoped_view is None
 
 
+@pytest.mark.parametrize("kind,count", [("bonus_augment", 1), ("unknown", 1), (None, 4)])
+def test_nonstandard_round_releases_existing_stage_scope_and_ignores_level(kind, count):
+    clock = [100.]
+    scope = pin(clock)
+    selection = event()
+    assert scope.resolve(selection, context(None), VIEW, completed_selection_count=3).stage == 4
+    if kind is not None:
+        selection["source"]["selection_kind"] = kind
+    scope.cache.load = lambda *_args: pytest.fail("nonstandard selection must not load Stage or all data")
+    assert scope.observe(selection, context(18), completed_selection_count=count) is None
+    result = scope.resolve(selection, context(18), VIEW, completed_selection_count=count)
+    assert result.reason == "nonstandard_selection" and result.frozen
+    assert result.stage is None and result.scoped_view is None and result.aramkit_run_id == ""
+
+
+def test_production_ready_slot_can_consume_timely_preclassification_samples_after_deadline(tmp_path, monkeypatch):
+    from hextech.infrastructure.vision.matcher import candidate_from_ocr_evidence
+    from hextech.interfaces.overlay import host_data_preparation
+    from hextech.interfaces.overlay.host_stage_stats import OverlayStageRuntime
+    from hextech.modules.vision.events import build_overlay_event, read_overlay_event, write_overlay_event
+
+    clock = [100.]
+    def monotonic():
+        return clock[0]
+
+    monkeypatch.setattr(host_data_preparation, "time", SimpleNamespace(time=monotonic, monotonic=monotonic))
+    preparation = host_data_preparation.OverlayDataPreparation(SimpleNamespace())
+    preparation._unclassified_input_scope = pin(clock)
+    runtime = OverlayStageRuntime()
+    opening = {"source": {**event(0)["source"], "selection_window_active": False, "sidecar_instance_id": "sidecar-A"}}
+    runtime.classify(opening, {**context(10, start=99.5), "game_time_seconds": 300})
+    selection = build_overlay_event([], source_tag="vision-sidecar", selection_type="hextech", active=True)
+    selection["source"].update(event()["source"], selection_kind="unknown", scene_state="active",
+                               sidecar_instance_id="sidecar-A")
+    preparation.observe_input(selection)
+
+    clock[0] = 100.4
+    assert preparation.observe_unclassified_stage(selection, context(11, seq=1, start=100.3)) is None
+    clock[0] = 100.8
+    sampled = context(11, seq=2, start=100.7)
+    receipt = preparation.observe_unclassified_stage(selection, sampled)
+    assert receipt is not None and receipt.stage_context.stage == 3
+    assert runtime.classify(selection, sampled, confirmation=receipt)["source"]["selection_kind"] == "unknown"
+
+    recognized = candidate_from_ocr_evidence(0, {
+        "state": "admitted", "canonical_id": "3060", "name": "匹配卡面", "confidence": .99, "match_rule": "exact",
+    })
+    assert recognized is not None
+    selection["slots"][0] = recognized.ready_slot()
+    path = tmp_path / "vision-event.json"
+    write_overlay_event(selection, path)
+    public = read_overlay_event(path)
+    assert public["slots"][0]["augment_id"] == "3060"
+    assert public["slots"][0]["canonical_id"] == ""
+    clock[0] = 102.2
+    latest = context(12, seq=3, start=102.15)
+    available_receipt = preparation.observe_unclassified_stage(public, latest)
+    resolved = runtime.classify(public, latest, confirmation=available_receipt)
+    assert resolved["source"]["classified_stage"] == 3
+    scope = pin(clock).resolve(resolved, latest, VIEW, completed_selection_count=2,
+                               confirmation_started_at=100., input_confirmation=available_receipt)
+    assert scope.status == "ready" and scope.stage == 3
+
+    wrong_range = context(15, seq=4, start=102.15)
+    assert OverlayStageRuntime().classify(public, wrong_range, confirmation=available_receipt)["source"]["selection_kind"] == "unknown"
+    mismatched = {**resolved, "source": {**resolved["source"], "classified_stage": 4}}
+    wrong_scope = pin(clock).resolve(mismatched, wrong_range, VIEW, completed_selection_count=2,
+                                     confirmation_started_at=100., input_confirmation=available_receipt)
+    assert wrong_scope.stage is None and wrong_scope.reason == "stage_unconfirmed"
+
+
 def test_publisher_restart_and_stage_change_restart_confirmation():
     clock = [100.]
     scope = pin(clock)

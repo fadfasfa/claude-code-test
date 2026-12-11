@@ -4,16 +4,19 @@ from __future__ import annotations
 from collections import OrderedDict
 from copy import deepcopy
 from functools import wraps
+import logging
 import threading
 
 from hextech.modules.acquisition.hextech.production_pool import validate_production_augment_pool
-from hextech.modules.acquisition.mayhem.merge import merge_mayhem_payloads
+from hextech.modules.acquisition.mayhem.merge import merge_published_mayhem_payload
 from hextech.modules.recommendation.hero_rankings import build_hero_rankings
 from hextech.modules.recommendation.card_projection import project_augment_cards
 from hextech.modules.recommendation.hints import normalize_augment_name, normalize_augment_id
 
 from .release_store import closure, checked_file, checked_object
 from .validation import SnapshotValidationError
+
+logger = logging.getLogger(__name__)
 
 
 def _locked(method):
@@ -63,6 +66,7 @@ class ReleaseQuery:
         self.allowed = set(self.pool["canonical_ids"])
         self._hero_cache = OrderedDict()
         self._ranking_cache = None
+        self._ranking_patch = ""
         self._synergy_cache = None
         self._hints_cache = None
 
@@ -75,6 +79,7 @@ class ReleaseQuery:
     def _ensure_ranking(self):
         if self._ranking_cache is None:
             _, payload = self.unit(self.ranking)
+            self._ranking_patch = str(payload["version"].get("version") or "")
             rows = [{"id": row["id"], "source_rank": row["rank"], "source_tier": row["tier"],
                      "sample_count": row["stats"]["sampleCount"], "win_rate": row["stats"]["winRate"],
                      "pick_rate": row["stats"]["pickRate"]} for row in payload["rows"]]
@@ -86,6 +91,11 @@ class ReleaseQuery:
         return deepcopy(self._ensure_ranking())
 
     @_locked
+    def ranking_patch(self):
+        self._ensure_ranking()
+        return self._ranking_patch
+
+    @_locked
     def champion(self, value):
         needle = str(value).strip().casefold()
         row = next((row for row in self._ensure_ranking() if needle in {row["id"].casefold(), row["name"].casefold()}), None)
@@ -93,10 +103,20 @@ class ReleaseQuery:
 
     def _ensure_synergy(self):
         if self._synergy_cache is None:
-            data = self.unit(self.optional["apex"])[1] if "apex" in self.optional else {}
+            data = {}
+            if "apex" in self.optional:
+                try:
+                    data = self.unit(self.optional["apex"])[1]
+                except SnapshotValidationError as exc:
+                    logger.warning("Apex optional artifact rejected: %s", exc)
             if "mayhem" in self.optional:
-                data = merge_mayhem_payloads(apex_payload=data, mayhem_payload=self.unit(self.optional["mayhem"])[1],
-                    manifest_payload=list(self.augments.values()), core_payload=self.champions_catalog)["merged_payload"]
+                try:
+                    data = merge_published_mayhem_payload(
+                        apex_payload=data, mayhem_payload=self.unit(self.optional["mayhem"])[1],
+                        manifest_payload=list(self.augments.values()), core_payload=self.champions_catalog,
+                    )
+                except (ValueError, TypeError) as exc:
+                    logger.warning("Mayhem optional artifact rejected: %s", exc)
             self._synergy_cache = data
         return self._synergy_cache
 
@@ -166,8 +186,14 @@ class ReleaseQuery:
             cache = {"schema_version": 1, "generated_at": __import__("time").time(),
                      "source": {"production_augment_pool": deepcopy(self.pool), "private_policy_stats_enabled": True},
                      "hints": hints, "name_index": aliases}
-            if self.optional:
-                enrich_overlay_hint_cache_with_synergy(cache, self._ensure_synergy(), previous_report=None)
+            if self.optional and (synergy := self._ensure_synergy()):
+                enriched = deepcopy(cache)
+                try:
+                    enrich_overlay_hint_cache_with_synergy(enriched, synergy, previous_report=None)
+                except ValueError as exc:
+                    logger.warning("Optional Overlay synergy projection rejected: %s", exc)
+                else:
+                    cache = enriched
             self._hints_cache = cache
         return self._hints_cache
 

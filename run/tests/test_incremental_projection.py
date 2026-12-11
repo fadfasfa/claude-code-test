@@ -188,11 +188,14 @@ def optional_pointer(catalog, source, payload, *, metadata=None):
 
 
 @pytest.mark.parametrize("available", [("apex",), ("mayhem",), ("apex", "mayhem")])
-def test_optional_sources_merge_independently(inputs, available):
+@pytest.mark.parametrize("mayhem_version", [None, 1])
+def test_optional_sources_merge_independently(inputs, available, mayhem_version):
     catalog, _, _, _, _, ranking, heroes = inputs
     apex = {"1": {"name": "Hero1", "synergy_items": [{"augment_names": ["强化一"],
              "content": "Apex content", "author": "Apex", "tier": "Gold", "rating": "5"}]}}
     mayhem = {"items": [{"champion_id": "1", "augment_names": ["强化一"], "body": "Mayhem content"}]}
+    if mayhem_version is not None:
+        mayhem["schema_version"] = mayhem_version
     candidates = {source: optional_pointer(catalog, source, apex if source == "apex" else mayhem) for source in available}
     result = IncrementalProjection(catalog).build_references(ranking, heroes, candidates)
     view = release_view(catalog,result)

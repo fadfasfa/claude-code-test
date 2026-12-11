@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 import math
 from typing import Any, Mapping
 
+from hextech.modules.vision.events import SLOT_COUNT
 from hextech.modules.vision.layout import LayoutTransform
 
 
@@ -52,6 +53,7 @@ class HeldSceneEvidence:
                        binding: CaptureBinding) -> HeldSceneEvidence | None:
         source = raw_event.get("source")
         if (not binding.valid or not tracker.scene_active or tracker.body_shard_latched
+            or len(tracker.slots) != SLOT_COUNT
             or tracker.epoch != binding.selection_epoch or raw_event.get("selection_type") != "hextech"
             or not isinstance(source, Mapping) or source.get("scene_present") is not True
             or source.get("selection_button_present") is not True

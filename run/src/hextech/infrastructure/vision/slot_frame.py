@@ -6,9 +6,6 @@ from .slot_reducer import begin_explicit_transition, record_slot_observation, up
 from .completed_evidence import apply_completed_ocr_evidence, reconcile_ocr_owners
 from .state_models import pending_temporal_state
 
-SLOT_COUNT = 3
-
-
 def reduce_slots(
     self,
     raw_event: Mapping[str, Any],
@@ -20,6 +17,7 @@ def reduce_slots(
     """累计本帧逐槽证据；grace 期间只推进仍未确认且名称仍可见的槽。"""
 
     completed = raw_event.get("_completed_ocr_evidence")
+    slot_count = len(self.slots)
     outcomes = raw_event.get("_completed_ocr_outcomes")
     raw_slots = raw_event.get("_raw_slots") if isinstance(raw_event.get("_raw_slots"), list) else []
     cursor_over_slots = {
@@ -29,13 +27,13 @@ def reduce_slots(
             if isinstance(source.get("cursor_over_slots"), list)
             else []
         )
-        if isinstance(value, int) and not isinstance(value, bool) and 0 <= value < SLOT_COUNT
+        if isinstance(value, int) and not isinstance(value, bool) and 0 <= value < slot_count
     }
     candidates, rejection_reasons = arbitrate_slot_candidates(
         raw_slots,
         [track.stable_slot for track in self.slots],
         cursor_over_slots=cursor_over_slots,
-        slot_count=SLOT_COUNT,
+        slot_count=slot_count,
     )
     template_candidates = tuple(candidates)
     try:
@@ -49,18 +47,23 @@ def reduce_slots(
         transition_slot = -1
     transition_source = str(source.get("transition_source") or "")
     transition_kind = str(source.get("transition_kind") or "")
+    clicked_slots = set()
+    if source.get("selection_click") and transition_kind != "card":
+        if transition_slot >= 0 and (transition_kind == "reroll" or transition_source == "async_mouse_down"):
+            clicked_slots.add(transition_slot)
+        else:
+            clicked_slots.update(cursor_over_slots)
     transitioned = set()
     for index, track in enumerate(self.slots):
-        if (source.get("selection_click") and transition_kind != "card"
-            and (index in cursor_over_slots or (transition_source == "async_mouse_down" and transition_slot == index))):
+        if index in clicked_slots:
             if begin_explicit_transition(track, observed_at=observed_at, frame_id=frame_id,
                                         reason="slot_click_async" if transition_source == "async_mouse_down" else "slot_click"):
                 transitioned.add(index)
             elif (track.last_transition_frame_id == frame_id and track.replacement_transition_reason):
                 # begin_frame已推进这次明确重随；finish只沿用待确认状态，不再推进代际。
                 transitioned.add(index)
-    lexical_evidence = [None] * SLOT_COUNT
-    for index in range(SLOT_COUNT):
+    lexical_evidence = [None] * slot_count
+    for index in range(slot_count):
         raw_slot = raw_slots[index] if index < len(raw_slots) and isinstance(raw_slots[index], Mapping) else {}
         evidence = raw_slot.get("ocr_production") if isinstance(raw_slot.get("ocr_production"), Mapping) else None
         if evidence is None:
@@ -117,7 +120,7 @@ def reduce_slots(
                 or ""
             )
             == ocr_candidate.identity
-            for owner in range(SLOT_COUNT)
+            for owner in range(slot_count)
         )
         if stable_owner_conflict:
             candidates[index] = None
@@ -164,17 +167,9 @@ def reduce_slots(
             candidates[index] = track.observations[-1].candidate
     reconcile_ocr_owners(self.slots, candidates, rejection_reasons, observed_at=observed_at)
     rendered_slots: list[dict[str, Any]] = []
-    for index in range(SLOT_COUNT):
+    for index in range(slot_count):
         track = self.slots[index]
-        explicit_transition = bool(
-            source.get("selection_click")
-            and transition_kind != "card"
-            and (
-                index in cursor_over_slots
-                or (transition_source == "async_mouse_down" and transition_slot == index)
-            )
-        )
-        if index in cursor_over_slots or explicit_transition:
+        if index in cursor_over_slots or index in clicked_slots:
             if index in transitioned:
                 pending = unknown_slot(index, diagnostic="replacement_transition")
                 pending.update(

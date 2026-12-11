@@ -38,6 +38,8 @@ from .canvas_renderer import (
 )
 from .data_notice import build_data_notice as _data_notice
 from .data_notice import stats_stale_text as _stats_stale_text
+from .display_contract import selection_kind
+from hextech.modules.vision.events import event_slot_count
 def _query_hint(slot: Mapping[str, Any], hint_cache: Mapping[str, Any] | None) -> dict[str, Any]:
     if not isinstance(hint_cache, Mapping):
         return {}
@@ -464,7 +466,7 @@ def build_render_model(
     context: Mapping[str, Any] | None,
     recent_context: Mapping[str, Any] | None = None,
 ) -> OverlayRenderModel:
-    """把共享数据收口为稳定三统计窗和仅命中联动的展示模型。"""
+    """把共享数据收口为逐槽统计窗和仅命中联动的展示模型。"""
 
     context = _effective_context(context, recent_context)
     slots = snapshot.get("slots") if isinstance(snapshot.get("slots"), list) else []
@@ -477,7 +479,7 @@ def build_render_model(
     )
     stats: list[StatPanelModel] = []
     synergies: list[SynergyPanelModel] = []
-    for index in range(3):
+    for index in range(event_slot_count(snapshot)):
         slot = slots[index] if index < len(slots) and isinstance(slots[index], Mapping) else {}
         state = _clean_text(slot.get("state"), limit=32)
         slot_name = _clean_text(slot.get("name"), limit=60)
@@ -486,7 +488,11 @@ def build_render_model(
         name = _clean_text(hint.get("name") or slot_name, limit=60)
         tier = _clean_text(hint.get("tier") or slot.get("tier"), limit=24)
         explicit_display = _data_reason_display(slot.get("data_reason"))
-        if explicit_display is not None:
+        if ready and selection_kind(snapshot) != "regular_augment":
+            stats_text = status_text = "阶段未确认"
+            status_code = "STAGE_UNCONFIRMED"
+            winrate_text = pickrate_text = ""
+        elif explicit_display is not None:
             stats_text, status_code, winrate_text, pickrate_text, status_text = explicit_display
         elif ready:
             if not hint:
@@ -532,6 +538,8 @@ def build_render_model(
                 "hint_id": _clean_text(hint.get("augment_id"), limit=60),
                 "stats_tone": "default",
                 "low_sample_outline": False,
+                "fallback_reason": "nonstandard_selection"
+                if ready and selection_kind(snapshot) != "regular_augment" else "",
             }
         )
         if not ready:
@@ -598,9 +606,11 @@ def build_render_model_from_session(
         "CONTEXT_MISSING": ("等待当前英雄", "等待英雄上下文"),
         "CONTEXT_EXPIRED": ("等待当前英雄", "等待当前英雄"),
     }
-    for index in range(3):
+    slot_count = len(state.vision.slots) if state.vision and state.vision.slots else 3
+    for index in range(slot_count):
         row = rows[index] if index < len(rows) and isinstance(rows[index], Mapping) else {}
-        slot_state = _clean_text(row.get("state"), limit=32) or "detecting"
+        recognized = state.vision.slots[index] if state.vision and index < len(state.vision.slots) else None
+        slot_state = _clean_text(row.get("state"), limit=32) or (recognized.state.value if recognized else "detecting")
         status_code = _clean_text(row.get("status_code"), limit=48)
         if not recommendation:
             if state.context is None or state.context.local_champion_id is None:
@@ -649,6 +659,8 @@ def build_render_model_from_session(
         sample_count: int | None = None
         stats_scope_value = _clean_text(normalized_stats.get("stats_scope"), limit=24)
         fallback_reason = _clean_text(normalized_stats.get("fallback_reason"), limit=80)
+        if status_code == "STAGE_UNCONFIRMED" and isinstance(stats_scope, Mapping):
+            fallback_reason = _clean_text(stats_scope.get("reason"), limit=80)
         if status_code == "STATS_STALE" and (
             (winrate_text and pickrate_text) or _ranking_stats_text(normalized_stats)
         ):
@@ -681,8 +693,8 @@ def build_render_model_from_session(
         else:
             stats_text, status_text = labels.get(status_code, ("暂无统计", "暂无统计"))
             winrate_text = pickrate_text = ""
-        name = _clean_text(row.get("name"), limit=60)
-        tier = _clean_text(row.get("tier"), limit=24)
+        name = _clean_text(row.get("name") or (recognized.name if recognized else ""), limit=60)
+        tier = _clean_text(row.get("tier") or (recognized.tier if recognized else ""), limit=24)
         ready = slot_state == "ready"
         stats.append(
             {

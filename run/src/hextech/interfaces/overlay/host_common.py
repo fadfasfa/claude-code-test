@@ -122,6 +122,55 @@ class MSG(ctypes.Structure):
     ]
 
 
+def _draw_waiting_status(canvas: tk.Canvas, reason: str) -> None:
+    """非选择态只显示轻量提示，不能把空事件重新解释为三张检测中卡片。"""
+
+    message = {
+        "selection_completed": "海克斯选择已完成，等待下一次选择",
+        "waiting_context": "等待英雄上下文",
+        "waiting_gameflow": "等待游戏状态",
+    }.get(reason, "等待海克斯选择")
+    canvas.delete("all")
+    canvas.create_rectangle(8, 8, 420, 42, fill="#010A13", outline="#785A28")
+    canvas.create_text(
+        20,
+        25,
+        text=message,
+        fill="#F0E6D2",
+        anchor="w",
+        font=("Microsoft YaHei UI", 11, "bold"),
+    )
+
+
+def _drain_hotkey_requests(request_queue: "queue.Queue[str]", visibility: dict[str, Any]) -> None:
+    while True:
+        try:
+            request = request_queue.get_nowait()
+        except queue.Empty:
+            return
+        if request == "toggle_mode":
+            visibility["display_mode"] = (
+                "compact" if visibility.get("display_mode") == "expanded" else "expanded"
+            )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Hextech game overlay host。")
+    parser.add_argument("--game-overlay", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--diagnostic", action="store_true", help="记录去重诊断日志，不绘制状态 UI。")
+    parser.add_argument("--self-check", action="store_true", help="执行无 GUI overlay 入口自检后退出。")
+    parser.add_argument("--presentation-smoke", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--acceptance-screenshot", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--acceptance-width", type=int, default=1280, help=argparse.SUPPRESS)
+    parser.add_argument("--acceptance-height", type=int, default=720, help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--acceptance-display-mode",
+        choices=("compact", "expanded"),
+        help=argparse.SUPPRESS,
+    )
+    return parser
+
+
 class HotkeyController:
     """保存全局热键线程状态，便于主线程退出时发 WM_QUIT 收尾。"""
 

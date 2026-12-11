@@ -1,6 +1,8 @@
 """Vision sidecar scene_geometry 职责模块。"""
 from __future__ import annotations
 
+from hextech.modules.vision.layout import LayoutTransform, apply_transform, pick_card_panels
+
 from hextech.infrastructure.vision.sidecar_common import (
     Any,
     BUTTON_CENTER_MAX_RATIO,
@@ -16,6 +18,29 @@ from hextech.infrastructure.vision.sidecar_common import (
     ROI_PRESETS,
     RoiPreset,
 )
+
+def observed_recognition_boxes(
+    panels: tuple[tuple[float, float, float, float], ...],
+    size: tuple[int, int],
+    preset: RoiPreset,
+) -> tuple[tuple[tuple[int, int, int, int], ...], tuple[tuple[int, int, int, int], ...]]:
+    """Project the existing card-local recognition regions into measured card outlines."""
+    left, top, right, bottom = pick_card_panels(size)[0]
+    local = [
+        ((box[0] - left) / (right - left), (box[1] - top) / (bottom - top),
+         (box[2] - left) / (right - left), (box[3] - top) / (bottom - top))
+        for box in (preset.slots[0], preset.name_slots[0])
+    ]
+    icon_boxes = []
+    name_boxes = []
+    for x1, y1, x2, y2 in panels:
+        width, height = x2 - x1, y2 - y1
+        for (roi_left, roi_top, roi_right, roi_bottom), boxes in zip(local, (icon_boxes, name_boxes), strict=True):
+            boxes.append(apply_transform(
+                (x1 + roi_left * width, y1 + roi_top * height, x1 + roi_right * width, y1 + roi_bottom * height),
+                size, LayoutTransform(),
+            ))
+    return tuple(icon_boxes), tuple(name_boxes)
 
 def resolve_roi_preset(width: int, height: int, *, preset: str = "auto") -> RoiPreset:
     """按捕获尺寸选择 ROI 预设；16:10 2K 优先落到 2560x1600。"""

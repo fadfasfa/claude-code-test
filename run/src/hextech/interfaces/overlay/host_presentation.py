@@ -19,6 +19,7 @@ from hextech.interfaces.overlay.host_platform import (
     _sample_screen_pixels,
     _show_overlay_hwnd,
 )
+from hextech.modules.vision.events import event_slot_count
 
 
 logger = logging.getLogger(__name__)
@@ -122,6 +123,9 @@ def presentation_status(visibility: Mapping[str, Any]) -> dict[str, Any]:
         "event_selection_epoch": int(state.get("event_selection_epoch") or 0),
         "event_selection_revision": int(state.get("event_selection_revision") or 0),
         "ready_frame": bool(state.get("ready_frame")),
+        "event_slot_count": int(state.get("event_slot_count") or 0),
+        "drawn_stat_slots": list(state.get("drawn_stat_slots") or []),
+        "bound_slots": list(state.get("bound_slots") or []),
         "desired_visible": bool(visibility.get("window_visible")),
         "actual_visible": bool(state.get("ws_visible") and not state.get("iconic") and state.get("cloaked") is not True),
         "geometry_version": int(visibility.get("geometry_version") or 0),
@@ -136,6 +140,7 @@ def mark_canvas_drawn(
     completed_at: float | None = None,
     ready_frame: bool = False,
     event: Mapping[str, Any] | None = None,
+    model: Mapping[str, Any] | None = None,
 ) -> None:
     """记录 Canvas 命令完成；这里绝不把它冒充为屏幕呈现完成。"""
 
@@ -164,6 +169,20 @@ def mark_canvas_drawn(
     state["event_selection_epoch"] = int(source.get("selection_epoch") or 0)
     state["event_selection_revision"] = int(source.get("selection_revision") or 0)
     state["ready_frame"] = bool(ready_frame)
+    state["event_slot_count"] = event_slot_count(event) if event is not None else 0
+    layout = visibility.get("display_layout")
+    state["drawn_stat_slots"] = list(layout.get("stat_slots_drawn") or []) if isinstance(layout, Mapping) else []
+    slots = event.get("slots") if isinstance(event, Mapping) else None
+    drawn_rows = model.get("stats") if model is not None else None
+    drawn_codes = {
+        row.get("slot"): row.get("status_code")
+        for row in drawn_rows if isinstance(row, Mapping) and row.get("slot") in state["drawn_stat_slots"]
+    } if isinstance(drawn_rows, list) else {}
+    state["bound_slots"] = [
+        {**{key: slot.get(key) for key in ("slot", "state", "augment_id", "name", "slot_generation")},
+         "drawn_status_code": drawn_codes.get(slot.get("slot"), "")}
+        for slot in slots[:state["event_slot_count"]] if isinstance(slot, Mapping)
+    ] if isinstance(slots, list) else []
     state["bound_timing"] = {
         **{key: float(timing.get(key) or 0.0) for key in (
             "capture_started_at", "captured_at", "recognition_completed_at", "event_written_at",

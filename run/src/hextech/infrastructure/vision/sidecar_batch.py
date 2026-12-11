@@ -43,7 +43,7 @@ def _detect_slots(
     name_crops: Sequence[Image.Image] | None = None,
     eligible_slots: Sequence[bool] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """提取三槽指纹后按通道批量投影，避免同一大矩阵每槽重复调用。"""
+    """提取当前卡槽指纹，再按通道批量投影。"""
 
     total_started = time.perf_counter()
     evidence_started = time.perf_counter()

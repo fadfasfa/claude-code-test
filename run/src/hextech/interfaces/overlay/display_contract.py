@@ -1,9 +1,38 @@
-"""显示入口共用的场景硬门与固定屏幕规格；不消费逐帧识别校准。"""
+"""显示入口共用的选卡场景、窗口和布局验证。"""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from typing import Any
+
+from hextech.modules.vision.events import FOUR_CARD_LAYOUT_ID, event_slot_count, observed_slot_panels
+
+
+def selection_kind(event: Mapping[str, Any]) -> str:
+    source = event.get("source") if isinstance(event.get("source"), Mapping) else {}
+    kind = source.get("selection_kind", "regular_augment")
+    return kind if kind in ("regular_augment", "bonus_augment") else "unknown"
+
+
+def trusted_slot_layout(
+    event: Mapping[str, Any], target_hwnd: int | None, target_rect: tuple[int, int, int, int] | None,
+) -> bool:
+    count = event_slot_count(event)
+    source = event.get("source") if isinstance(event.get("source"), Mapping) else {}
+    if count != 4:
+        return count == 3 and source.get("layout_id") != FOUR_CARD_LAYOUT_ID
+    panels = observed_slot_panels(source)
+    observed_rect = source.get("client_rect")
+    if (
+        not panels or not target_hwnd or source.get("window_hwnd") != target_hwnd
+        or target_rect is None or not isinstance(observed_rect, (list, tuple))
+        or len(observed_rect) != 4 or any(type(edge) is not int for edge in observed_rect)
+    ):
+        return False
+    width, height = target_rect[2] - target_rect[0], target_rect[3] - target_rect[1]
+    return width > 1 and height > 1 and (
+        observed_rect[2] - observed_rect[0], observed_rect[3] - observed_rect[1]
+    ) == (width, height)
 
 
 def fragment_selection(event: Mapping[str, Any]) -> bool:

@@ -10,6 +10,32 @@ import pytest
 from tooling.acceptance.overlay_performance_probe import build_real_session_performance_report
 
 
+def test_four_slot_full_canvas_requires_bound_fourth_drawn_ready_slot(tmp_path):
+    timeline, reports = _fixture(tmp_path)
+    rows = [json.loads(line) for line in timeline.read_text(encoding="utf-8").splitlines()]
+    for row in rows:
+        if row["selection_epoch"] == 1:
+            row["slot_count"] = 4
+    timeline.write_text("\n".join(json.dumps(row) for row in rows), encoding="utf-8")
+    partial = build_real_session_performance_report(timeline, reports)
+    four = partial["first_full_canvas"]["by_slot_count"]["4"]
+    assert four["expected_epoch_count"] == 1 and four["count"] == 0 and not four["passed"]
+
+    for path in reports.glob("overlay-session-*.json"):
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if payload["source"]["selection_epoch"] != 1 or not payload["presentation"]["ready_frame"]:
+            continue
+        payload["presentation"].update(
+            event_slot_count=4, state="composed", drawn_stat_slots=[0, 1, 2, 3],
+            bound_slots=[{"slot": slot, "state": "ready", "augment_id": str(slot + 1), "drawn_status_code": "READY"}
+                         for slot in range(4)],
+        )
+        path.write_text(json.dumps(payload), encoding="utf-8")
+    correct = build_real_session_performance_report(timeline, reports)
+    four = correct["first_full_canvas"]["by_slot_count"]["4"]
+    assert four["expected_epoch_count"] == 1 and four["count"] == 1 and four["passed"]
+
+
 def _fixture(
     root: Path,
     *,

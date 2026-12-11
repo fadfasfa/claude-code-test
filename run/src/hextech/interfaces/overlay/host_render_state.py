@@ -11,11 +11,12 @@ import tkinter as tk
 from typing import Any, Callable, Mapping
 
 from hextech.interfaces.overlay.canvas_renderer import resolve_overlay_layout
-from hextech.interfaces.overlay.display_contract import display_profile, fragment_selection
+from hextech.interfaces.overlay.display_contract import display_profile, fragment_selection, selection_kind, trusted_slot_layout
 from hextech.interfaces.overlay.host_common import RENDER_ERROR_BACKOFF_AFTER, RENDER_ERROR_BACKOFF_MAX_MS
 from hextech.interfaces.overlay.host_presentation import mark_canvas_drawn
 from hextech.interfaces.overlay.renderer import draw_overlay_frame
 from hextech.modules.data.overlay_source import apply_overlay_display_policy
+from hextech.modules.vision.events import event_slot_count, observed_slot_panels
 from hextech.modules.vision.layout import LayoutTransform
 
 
@@ -104,7 +105,7 @@ def _snapshot_slots(snapshot: Mapping[str, Any]) -> list[Mapping[str, Any]]:
 
 def snapshot_slot_generations(snapshot: Mapping[str, Any]) -> tuple[int | str, ...]:
     slots = _snapshot_slots(snapshot)
-    return tuple(_slot_generation(slots[index] if index < len(slots) else {}) for index in range(3))
+    return tuple(_slot_generation(slots[index] if index < len(slots) else {}) for index in range(event_slot_count(snapshot)))
 
 
 def _detecting_stat(slot_index: int, diagnostic: str = "") -> dict[str, Any]:
@@ -160,12 +161,15 @@ class SlotRenderCache:
         state = str(slot.get("state") or "")
         return state != "ready" or entry.get("identity") == _slot_identity(slot)
 
-    def build_shell(self, snapshot: Mapping[str, Any], *, current_selection_key: object) -> dict[str, Any]:
-        self._ensure_selection(current_selection_key)
+    def build_shell(
+        self, snapshot: Mapping[str, Any], *, current_selection_key: object, use_stage_stats: bool = True,
+    ) -> dict[str, Any]:
+        count = event_slot_count(snapshot)
+        self._ensure_selection((current_selection_key, count, selection_kind(snapshot), use_stage_stats))
         slots = _snapshot_slots(snapshot)
         stats: list[dict[str, Any]] = []
         synergies: list[dict[str, Any]] = []
-        for index in range(3):
+        for index in range(count):
             slot = slots[index] if index < len(slots) else {}
             entry = self._slots.get(index)
             if entry is not None and self._reusable(entry, slot):
@@ -175,7 +179,12 @@ class SlotRenderCache:
                     synergies.append(dict(synergy))
             else:
                 self._slots.pop(index, None)
-                stats.append(_detecting_stat(index, str(slot.get("diagnostic") or "")))
+                row = _detecting_stat(index, str(slot.get("diagnostic") or ""))
+                if not use_stage_stats and slot.get("state") == "ready":
+                    row.update(state="missing_stats", name=str(slot.get("name") or ""), tier=str(slot.get("tier") or ""),
+                               status_code="STAGE_UNCONFIRMED", stats_text="阶段未确认", status_text="阶段未确认",
+                               fallback_reason="nonstandard_selection")
+                stats.append(row)
         model = {"stats": stats, "synergies": synergies}
         if self._stage_indicator is not None:
             model["stage_indicator"] = dict(self._stage_indicator)
@@ -190,8 +199,10 @@ class SlotRenderCache:
         context_revision: int,
         generation_id: str,
         stats_scope_key: object = None,
+        use_stage_stats: bool = True,
     ) -> dict[str, Any]:
-        self._ensure_selection(current_selection_key)
+        count = event_slot_count(snapshot)
+        self._ensure_selection((current_selection_key, count, selection_kind(snapshot), use_stage_stats))
         if (
             context_revision != self._context_revision
             or generation_id != self._generation_id
@@ -219,7 +230,7 @@ class SlotRenderCache:
         }
         stats: list[dict[str, Any]] = []
         synergies: list[dict[str, Any]] = []
-        for index in range(3):
+        for index in range(count):
             slot = slots[index] if index < len(slots) else {}
             entry = self._slots.get(index)
             reusable = entry is not None and self._reusable(entry, slot)
@@ -301,12 +312,19 @@ def resolve_overlay_render_options(
     # 固定版式中的选择按钮安全区，不随动画或短暂漏检丢失。
     exclusion_zones = [(int(viewport_width * .39), int(height * .765),
                         int(viewport_width * .61), int(height * .855))]
+    slot_panels = observed_slot_panels(source) if event_slot_count(snapshot) == 4 else ()
+    button_box = source.get("button_box")
+    if (slot_panels and isinstance(button_box, (list, tuple)) and len(button_box) == 4
+        and all(type(edge) is int for edge in button_box)
+        and 0 <= button_box[0] < button_box[2] <= viewport_width and 0 <= button_box[1] < button_box[3] <= height):
+        exclusion_zones = [tuple(button_box)]
     return {
         "expanded": display_mode == "expanded",
         "show_synergy": not fragment_selection(snapshot),
         "exclusion_zones": tuple(exclusion_zones),
         "dpi_scale": _semantic_dpi(source.get("dpi_scale")),
         "layout_transform": LayoutTransform(),
+        "slot_panels": slot_panels,
     }
 
 
@@ -383,6 +401,8 @@ def present_overlay_model(
     """原子绘制一份完整 model；shell 也不先清空上一安全画面。"""
 
     viewport = canvas_viewport(canvas, config, target_rect=visibility.get("target_rect"))
+    if not trusted_slot_layout(snapshot, visibility.get("target_hwnd"), visibility.get("target_rect")):
+        raise ValueError("slot_layout_unavailable")
     render_options = resolve_overlay_render_options(
         snapshot,
         viewport_width=viewport[0],
@@ -395,7 +415,12 @@ def present_overlay_model(
         visibility["render_event_host_read_at"] = float(visibility.get("host_read_at") or 0.0)
         canvas.update_idletasks()
         visibility["shell_draw_completed_at"] = time.time()
-    mark_canvas_drawn(visibility, ready_frame=ready_frame, event=snapshot)
+    if ready_frame and event_slot_count(snapshot) == 4:
+        ready_frame = (
+            visibility["display_layout"]["stat_slots_drawn"] == list(range(4))
+            and all(row.get("status_code") not in {"DETECTING", "STATS_PREPARING"} for row in model["stats"])
+        )
+    mark_canvas_drawn(visibility, ready_frame=ready_frame, event=snapshot, model=model)
     return viewport
 
 
@@ -484,6 +509,8 @@ def render_semantic_key(
     source = snapshot.get("source") if isinstance(snapshot.get("source"), Mapping) else {}
     slots = _snapshot_slots(snapshot)
     layout_transform = (0.0, 0.0, 1.0)
+    count = event_slot_count(snapshot)
+    slot_panels = observed_slot_panels(source) if count == 4 else ()
     slot_key = tuple(
         (
             _slot_generation(slots[index] if index < len(slots) else {}),
@@ -491,7 +518,7 @@ def render_semantic_key(
             _slot_identity(slots[index] if index < len(slots) else {}),
             (slots[index] if index < len(slots) else {}).get("diagnostic") == "evidence_starved",
         )
-        for index in range(3)
+        for index in range(count)
     )
     return (
         str(source.get("session_id") or ""),
@@ -507,9 +534,13 @@ def render_semantic_key(
         _semantic_dpi(source.get("dpi_scale")),
         display_profile(*viewport),
         layout_transform,
-        _semantic_geometry_scale(viewport, layout_transform),
+        _semantic_geometry_scale(viewport, layout_transform) if not slot_panels else None,
         fragment_selection(snapshot),
-        display_geometry_key(viewport),
+        selection_kind(snapshot),
+        count,
+        display_geometry_key(viewport, slot_panels),
+        resolve_overlay_render_options(snapshot, viewport_width=viewport[0], viewport_height=viewport[1],
+                                       display_mode=display_mode)["exclusion_zones"] if slot_panels else (),
         display_context_key,
     )
 
@@ -543,14 +574,14 @@ def render_diagnostic_payload(model: Mapping[str, Any] | None, visibility: Mappi
         "data_preparation": dict(visibility.get("data_preparation_status") or {}),
         "synergies": [
             {key: row.get(key) for key in ("slot", "augment_name", "data_status", "status_text")}
-            for row in (model.get("synergies", []) if isinstance(model, Mapping) else [])[:3]
+            for row in (model.get("synergies", []) if isinstance(model, Mapping) else [])[:4]
             if isinstance(row, Mapping)
         ],
         "synergy_slots_drawn": list(visibility.get("drawn_synergy_slots") or [])
         if bool(visibility.get("window_visible")) else [],
         "synergy_states": [
             {"slot": row.get("slot"), "state": row.get("synergy_status", "SOURCE_UNAVAILABLE")}
-            for row in (model.get("stats", []) if isinstance(model, Mapping) else [])[:3]
+            for row in (model.get("stats", []) if isinstance(model, Mapping) else [])[:4]
             if isinstance(row, Mapping)
         ],
     }

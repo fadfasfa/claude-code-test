@@ -1,6 +1,9 @@
 """Vision sidecar diagnostics 职责模块。"""
 from __future__ import annotations
 
+from hextech.modules.vision.events import event_slot_count, observed_slot_panels
+from hextech.infrastructure.vision.sidecar_scene_geometry import observed_recognition_boxes
+
 import sys
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -24,7 +27,6 @@ from hextech.infrastructure.vision.sidecar_common import (
     OVERLAY_VISION_TRACE_FILE,
     Path,
     SCENE_SLOT_MIN_CONFIDENCE,
-    SLOT_COUNT,
     Sequence,
     V2_BUTTON_SEARCH_REGION,
     VISION_TRACE_REFRESH_SECONDS,
@@ -124,10 +126,15 @@ def _write_roi_diagnostic_dump(
     else:
         button_box = apply_transform(V2_BUTTON_SEARCH_REGION, image.size, LayoutTransform())
     image.crop(button_box).save(target / "button.png")
-    for index, box in enumerate(preset.slots):
-        image.crop(apply_transform(box, image.size, transform)).save(target / f"icon_{index}.png")
-    for index, box in enumerate(preset.name_slots):
-        image.crop(apply_transform(box, image.size, transform)).save(target / f"name_{index}.png")
+    panels = observed_slot_panels(source)
+    if panels:
+        icons, names = observed_recognition_boxes(panels, image.size, preset)
+    else:
+        icons = tuple(apply_transform(box, image.size, transform) for box in preset.slots)
+        names = tuple(apply_transform(box, image.size, transform) for box in preset.name_slots)
+    for kind, boxes in (("icon", icons), ("name", names)):
+        for index, box in enumerate(boxes):
+            image.crop(box).save(target / f"{kind}_{index}.png")
     report = build_vision_trace_payload(event_payload)
     timing = event_payload.get("timing") if isinstance(event_payload.get("timing"), Mapping) else {}
     report["observation"] = {
@@ -158,7 +165,7 @@ def build_vision_trace_payload(event_payload: Mapping[str, Any]) -> dict[str, An
     rendered_slots = event_payload.get("slots") if isinstance(event_payload.get("slots"), list) else []
     acceptance_rules = event_payload.get("_acceptance_rules") if isinstance(event_payload.get("_acceptance_rules"), list) else []
     slots: list[dict[str, Any]] = []
-    for index, slot in enumerate(raw_slots[:SLOT_COUNT]):
+    for index, slot in enumerate(raw_slots[:event_slot_count(event_payload)]):
         if not isinstance(slot, Mapping):
             continue
         rendered_slot = rendered_slots[index] if index < len(rendered_slots) and isinstance(rendered_slots[index], Mapping) else {}
@@ -185,6 +192,7 @@ def build_vision_trace_payload(event_payload: Mapping[str, Any]) -> dict[str, An
         "generated_at": time.time(),
         "active": bool(event_payload.get("active")),
         "selection_type": str(event_payload.get("selection_type") or ""),
+        "slot_count": event_slot_count(event_payload),
         "source": {
             "reason": str(source.get("reason") or ""),
             "gate_state": str(source.get("gate_state") or ""),
@@ -201,8 +209,10 @@ def build_vision_trace_payload(event_payload: Mapping[str, Any]) -> dict[str, An
             "latency_ms": source.get("latency_ms"),
             "scene_state": source.get("scene_state"),
             "scene_kind": source.get("scene_kind"),
+            "selection_kind": source.get("selection_kind"),
             "scene_score": source.get("scene_score"),
             "layout_id": source.get("layout_id"),
+            "slot_panels": observed_slot_panels(source),
             "layout_transform": source.get("layout_transform") if isinstance(source.get("layout_transform"), Mapping) else {},
             "selection_epoch": source.get("selection_epoch"),
             "scoreboard_key_down": source.get("scoreboard_key_down"),
@@ -250,7 +260,7 @@ def _vision_trace_signature(event_payload: Mapping[str, Any]) -> tuple[str, ...]
     raw_slots = event_payload.get("_raw_slots") if isinstance(event_payload.get("_raw_slots"), list) else []
     selection_active = source.get("selection_window_active") is True
     raw_signature: list[str] = []
-    for slot in raw_slots[:SLOT_COUNT]:
+    for slot in raw_slots[:event_slot_count(event_payload)]:
         if not isinstance(slot, Mapping):
             raw_signature.append("")
             continue
@@ -275,7 +285,7 @@ def _vision_trace_signature(event_payload: Mapping[str, Any]) -> tuple[str, ...]
         # 真机中光标划过卡片区域会让二者逐帧翻转，把 256 条历史在 4 分钟内
         # 全部冲成空闲帧。字段本身仍写入每条 history 条目，仅不参与签名。
         *_slot_signature(event_payload),
-        *(str(rule or "") for rule in acceptance_rules[:SLOT_COUNT]),
+        *(str(rule or "") for rule in acceptance_rules[:event_slot_count(event_payload)]),
         *raw_signature,
     )
 
@@ -395,7 +405,8 @@ def _selection_timeline_entry(event_payload: Mapping[str, Any], observation_seq:
     raw_slots = event_payload.get("_raw_slots") if isinstance(event_payload.get("_raw_slots"), list) else []
     rendered_slots = event_payload.get("slots") if isinstance(event_payload.get("slots"), list) else []
     slots: list[dict[str, Any]] = []
-    for index in range(SLOT_COUNT):
+    slot_count = event_slot_count(event_payload)
+    for index in range(slot_count):
         raw = raw_slots[index] if index < len(raw_slots) and isinstance(raw_slots[index], Mapping) else {}
         rendered = (
             rendered_slots[index]
@@ -464,6 +475,8 @@ def _selection_timeline_entry(event_payload: Mapping[str, Any], observation_seq:
         "selection_epoch": int(source.get("selection_epoch") or 0),
         "selection_revision": int(source.get("selection_revision") or 0),
         "selection_type": str(event_payload.get("selection_type") or ""),
+        "slot_count": slot_count,
+        "selection_kind": str(source.get("selection_kind") or "unknown"),
         "selection_window_active": source.get("selection_window_active") is True,
         "observation_kind": str(timing.get("observation_kind") or "recognition"),
         "captured_at": timing.get("captured_at"),
@@ -487,6 +500,7 @@ def _selection_timeline_entry(event_payload: Mapping[str, Any], observation_seq:
         "scene_score": source.get("scene_score"),
         "scene_kind": str(source.get("scene_kind") or ""),
         "layout_id": str(source.get("layout_id") or ""),
+        "slot_panels": observed_slot_panels(source),
         "layout_transform": {
             str(key): value for key, value in source.get("layout_transform", {}).items()
         }
@@ -513,6 +527,7 @@ def _selection_timeline_entry(event_payload: Mapping[str, Any], observation_seq:
         "mouse_event_sequence": int(source.get("mouse_event_sequence") or 0),
         "mouse_event_observed_at": source.get("mouse_event_observed_at"),
         "transition_source": str(source.get("transition_source") or ""),
+        "transition_kind": str(source.get("transition_kind") or ""),
         "transition_slot": source.get("transition_slot"),
         "scene_temporal_state": str(source.get("scene_temporal_state") or ""),
         "hold_evidence_state": str(source.get("hold_evidence_state") or ""),

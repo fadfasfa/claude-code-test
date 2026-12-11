@@ -27,6 +27,7 @@ from hextech.interfaces.overlay.host_common import (
 from hextech.interfaces.overlay.host_platform import _ensure_overlay_window_styles, _show_overlay_hwnd
 from hextech.interfaces.overlay.host_presentation import presentation_status
 from hextech.modules.data.ports.atomic import atomic_write_json
+from hextech.modules.vision.events import event_slot_count
 
 
 logger = logging.getLogger(__name__)
@@ -170,12 +171,10 @@ def _extract_event_status(snapshot: Mapping[str, Any]) -> dict[str, Any]:
         except (TypeError, ValueError):
             return None
 
-    ready_slots = optional_number(source.get("ready_slots"), int)
-    if ready_slots is None:
-        ready_slots = _snapshot_ready_slot_count(snapshot)
     return {
         "gate_state": str(source.get("gate_state") or "").strip(),
-        "ready_slots": max(0, min(3, int(ready_slots or 0))),
+        "ready_slots": _snapshot_ready_slot_count(snapshot),
+        "slot_count": event_slot_count(snapshot),
         "blocking_modal": bool(source.get("blocking_modal")),
         "latency_ms": optional_number(source.get("latency_ms"), float),
         "stable_frames": optional_number(source.get("stable_frames"), int),
@@ -220,28 +219,32 @@ def _log_waiting_context_diagnostic(
 
 
 def _snapshot_has_complete_ready_slots(snapshot: Mapping[str, Any]) -> bool:
+    count = event_slot_count(snapshot)
     slots = snapshot.get("slots") if isinstance(snapshot.get("slots"), list) else []
-    return len(slots) >= 3 and all(
+    return bool(count and len(slots) == count and all(
         isinstance(slot, Mapping)
         and slot.get("state") == "ready"
         and bool(str(slot.get("augment_id") or slot.get("name") or "").strip())
-        for slot in slots[:3]
-    )
+        for slot in slots
+    ))
 
 
 def _snapshot_ready_slot_count(snapshot: Mapping[str, Any]) -> int:
+    count = event_slot_count(snapshot)
     source = snapshot.get("source") if isinstance(snapshot.get("source"), Mapping) else {}
-    try:
-        return max(0, min(3, int(source.get("ready_slots"))))
-    except (TypeError, ValueError):
-        slots = snapshot.get("slots") if isinstance(snapshot.get("slots"), list) else []
-        return sum(
-            1
-            for slot in slots[:3]
-            if isinstance(slot, Mapping)
-            and slot.get("state") == "ready"
-            and bool(str(slot.get("augment_id") or slot.get("name") or "").strip())
-        )
+    slots = snapshot.get("slots") if isinstance(snapshot.get("slots"), list) else []
+    if count == 3 and "slot_count" not in snapshot and not slots:
+        try:
+            return max(0, min(count, int(source.get("ready_slots"))))
+        except (TypeError, ValueError):
+            pass
+    return sum(
+        1
+        for slot in slots[:count]
+        if isinstance(slot, Mapping)
+        and slot.get("state") == "ready"
+        and bool(str(slot.get("augment_id") or slot.get("name") or "").strip())
+    )
 
 
 def _cache_allows_private_stats(hint_cache: Mapping[str, Any] | None) -> bool:
@@ -369,10 +372,12 @@ def decide_visibility(
     stale_event_hold: bool = False,
     selection_type: str = "hextech",
     game_window_mode_status: str = "supported",
+    slot_count: int = 3,
+    layout_trusted: bool = True,
 ) -> tuple[bool, str]:
     """统一显隐决策，避免显示结果和诊断原因分叉。"""
 
-    resolved_ready_slots = (3 if content_ready else 0) if ready_slots is None else int(ready_slots)
+    resolved_ready_slots = (slot_count if content_ready else 0) if ready_slots is None else int(ready_slots)
     host_snapshot = resolve_overlay_visibility(
         user_enabled=user_enabled,
         gameflow_in_progress=gameflow_in_progress,
@@ -403,6 +408,8 @@ def decide_visibility(
         should_show, reason = False, (event_error or "selection_state_unavailable")
     elif should_show and event_error and not stale_event_hold:
         should_show, reason = False, event_error
+    elif should_show and not layout_trusted:
+        should_show, reason = False, "slot_layout_unavailable"
     elif should_show and selection_window_active is True and resolved_ready_slots <= 0:
         if str(selection_type or "") == "hextech":
             reason = "visible_detecting"
@@ -410,7 +417,7 @@ def decide_visibility(
             should_show, reason = False, "slots_detecting"
     elif should_show and stale_event_hold:
         reason = "visible_stale_hold"
-    elif should_show and resolved_ready_slots > 0 and resolved_ready_slots < 3:
+    elif should_show and 0 < resolved_ready_slots < slot_count:
         reason = "visible_partial"
 
     del diagnostic_mode
@@ -662,6 +669,7 @@ def _build_visibility_status_payload(
         "scene": {
             "selection_window_active": source.get("selection_window_active"),
             "ready_slots": int(visibility.get("ready_slots") or 0),
+            "slot_count": int(visibility.get("slot_count") or 0),
             "blocking_modal": bool(visibility.get("blocking_modal")),
             "scoreboard": bool(visibility.get("scoreboard_key_down")),
             "transient_pause": bool(source.get("transient_pause")),

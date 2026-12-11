@@ -588,6 +588,50 @@ def merge_mayhem_payloads(*, apex_payload: dict[str, Any], mayhem_payload: dict[
     }
 
 
+def merge_published_mayhem_payload(
+    *,
+    apex_payload: dict[str, Any],
+    mayhem_payload: dict[str, Any],
+    manifest_payload: list[dict[str, Any]],
+    core_payload: dict[str, Any],
+) -> dict[str, Any]:
+    """Union same-Catalog published combos with Apex, keeping Apex's duplicate."""
+    version = mayhem_payload.get("schema_version", 1)
+    items = mayhem_payload.get("items")
+    if type(version) is not int or version not in (1, 2) or not isinstance(items, list):
+        raise ValueError("Mayhem published combos schema invalid")
+    if version == 1:
+        return merge_mayhem_payloads(
+            apex_payload=apex_payload, mayhem_payload=mayhem_payload,
+            manifest_payload=manifest_payload, core_payload=core_payload,
+        )["merged_payload"]
+    augment_lookup = build_augment_lookup(manifest_payload)
+    _, champions = build_champion_lookup(core_payload)
+    merged = copy.deepcopy(apex_payload)
+    remove_mayhem_items(merged)
+    keys = build_apex_key_set(merged, augment_lookup)
+    for row in items:
+        if not isinstance(row, dict):
+            raise ValueError("Mayhem published combo row invalid")
+        champion = champions.get(str(row.get("champion_id") or ""))
+        names, item = row.get("augment_names"), row.get("synergy_item")
+        if (champion is None or not isinstance(names, list) or not names
+                or any(not isinstance(name, str) or name not in augment_lookup for name in names)
+                or not isinstance(item, dict) or item.get("source") != "arammayhem"
+                or item.get("augment_names") != names or not _mayhem_body(item)):
+            raise ValueError("Mayhem published combo does not match Catalog or projection")
+        key = _combo_key(champion.id, names)
+        if row.get("combo_key") != key:
+            raise ValueError("Mayhem published combo identity mismatch")
+        if key in keys:
+            continue
+        hero = _ensure_hero_payload(merged, champion)
+        hero["synergy_items"].append(dict(item))
+        hero["synergies"].append(_flat_synergy_string(item))
+        keys.add(key)
+    return merged
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="清洗并合并 ARAMMayhem combo 协同数据。")
     parser.add_argument("--apex-input", default="", help="已通过门禁的 Apex artifact；合并模式必须显式提供。")

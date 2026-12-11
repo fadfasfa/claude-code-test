@@ -195,8 +195,12 @@ def _add_native_layout_controls(ui):
     ui.list_frame = tk.Frame(ui.canvas)
     ui.canvas.create_window((0, 0), window=ui.list_frame, anchor="nw")
     ui.list_scrollbar = tk.Scrollbar(ui.list_shell)
-    ui.status_line_label = tk.Label(ui.root, text="isolated layout")
+    ui.status_bar = tk.Frame(ui.root)
+    ui.status_bar.pack()
+    ui.status_line_label = tk.Label(ui.status_bar, text="isolated layout")
     ui.status_line_label.pack()
+    ui.data_versions_label = tk.Label(ui.status_bar, text="名单 239 项 · 12345678　统计 16.22")
+    ui.data_versions_label.pack()
     ui.root.update_idletasks()
 
 

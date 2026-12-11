@@ -105,6 +105,30 @@ def test_missing_synergy_slot_does_not_shift_other_slots() -> None:
     assert layout["synergy_boxes"][0][2] == layout["card_boxes"][1][2]
 
 
+@pytest.mark.parametrize("expanded", [False, True])
+def test_four_observed_panels_draw_four_stats_and_aligned_synergies(expanded):
+    panels = ((.08, .27, .25, .81), (.30, .28, .48, .82), (.52, .27, .70, .81), (.74, .29, .92, .83))
+    model = _model()
+    for rows in model.values():
+        rows.append({**rows[-1], "slot": 3})
+    canvas = RecordingCanvas(2560, 1440)
+    performance = {}
+
+    layout = draw_overlay_frame(canvas, model, slot_panels=panels, expanded=expanded, perf_sink=performance)
+
+    assert performance["display_layout"]["stat_slots_drawn"] == [0, 1, 2, 3]
+    assert performance["display_layout"]["synergy_panel_drawn_slots"] == [0, 1, 2, 3]
+    assert performance["display_layout"]["anchor_qualification"] == "pending_real_device"
+    assert not performance["display_layout"]["calibration_evidence_sha256"]
+    assert len([item for item in canvas.text_calls if item["text"].startswith("胜率")]) == 4
+    for stage_box, stat_box, card_box in zip(layout["synergy_boxes"], layout["stat_boxes"], layout["card_boxes"], strict=True):
+        assert stage_box[0] == card_box[0] and stage_box[2] == card_box[2] and stage_box[3] < card_box[1]
+        assert card_box[0] < stat_box[0] < stat_box[2] < card_box[2]
+        assert card_box[1] < stat_box[1] < stat_box[3] < card_box[3]
+    with pytest.raises(ValueError, match="four_slot_layout_unavailable"):
+        draw_overlay_frame(canvas, model)
+
+
 def test_insufficient_vertical_space_hides_synergies() -> None:
     layout = draw_overlay_frame(RecordingCanvas(640, 360), _model(), expanded=False)
 

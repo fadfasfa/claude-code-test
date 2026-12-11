@@ -1,6 +1,8 @@
 """Vision sidecar event_loop 职责模块。"""
 from __future__ import annotations
 
+from hextech.modules.vision.events import FOUR_CARD_LAYOUT_ID, event_slot_count, observed_slot_panels
+
 from hextech.infrastructure.vision.sidecar_common import (
     Any,
     DEFAULT_EXIT_UNSTABLE_FRAMES,
@@ -8,7 +10,6 @@ from hextech.infrastructure.vision.sidecar_common import (
     LayoutTransform,
     Mapping,
     Sequence,
-    SLOT_COUNT,
     apply_transform,
     build_overlay_event,
     cursor_in_client_boxes,
@@ -33,6 +34,11 @@ def _cursor_over_card_slots(
 ) -> list[int]:
     """返回鼠标实际遮挡的槽位，避免整组三槽一起冻结。"""
 
+    if source.get("reason") == "selection_layout_unverified":
+        return []
+    panels = observed_slot_panels(source)
+    if source.get("layout_id") == FOUR_CARD_LAYOUT_ID and not panels:
+        return []
     raw_transform = source.get("layout_transform") if isinstance(source.get("layout_transform"), Mapping) else {}
     try:
         transform = LayoutTransform(
@@ -42,13 +48,14 @@ def _cursor_over_card_slots(
         )
     except (TypeError, ValueError):
         transform = LayoutTransform()
-    boxes = [apply_transform(box, frame_size, transform) for box in pick_card_panels(frame_size)]
+    boxes = [apply_transform(box, frame_size, LayoutTransform() if panels else transform)
+             for box in panels or pick_card_panels(frame_size)]
     cursor = get_cursor_screen_position()
     if cursor is None:
         return []
     return [
         index
-        for index, box in enumerate(boxes[:SLOT_COUNT])
+        for index, box in enumerate(boxes)
         if cursor_in_client_boxes(client_rect, [box], cursor_position=cursor)
     ]
 
@@ -60,13 +67,11 @@ def _slot_ready_for_display(slot: Mapping[str, Any]) -> bool:
 
 
 def _ready_slot_count(slots: Sequence[Mapping[str, Any]]) -> int:
-    return sum(1 for slot in list(slots)[:SLOT_COUNT] if _slot_ready_for_display(slot))
+    return sum(1 for slot in slots if _slot_ready_for_display(slot))
 
 
 def _scene_active_from_slots(slots: Sequence[Mapping[str, Any]]) -> bool:
-    """三张卡全部 ready 才具备正式显示条件。"""
-
-    return len(list(slots)[:SLOT_COUNT]) == SLOT_COUNT and _ready_slot_count(slots) == SLOT_COUNT
+    return len(slots) in (3, 4) and _ready_slot_count(slots) == len(slots)
 
 
 def _slot_signature(event_payload: Mapping[str, Any]) -> tuple[str, ...]:
@@ -85,13 +90,16 @@ def _slot_signature(event_payload: Mapping[str, Any]) -> tuple[str, ...]:
 
 def _loop_event_signature(event_payload: Mapping[str, Any]) -> tuple[str, ...]:
     source = event_payload.get("source") if isinstance(event_payload.get("source"), Mapping) else {}
+    layout = (str(event_slot_count(event_payload)), str(source.get("layout_id") or ""),
+              str(source.get("selection_epoch") or ""))
     if bool(event_payload.get("active")):
-        return ("active", *_slot_signature(event_payload))
+        return ("active", *layout, *_slot_signature(event_payload))
     if source.get("selection_window_active") is True:
         return (
             "selection",
             str(source.get("gate_state") or ""),
             str(_event_ready_slots(event_payload)),
+            *layout,
             *_slot_signature(event_payload),
         )
     # 同一原因可以先是可恢复暂停，随后升级为硬故障；错误类型必须进入签名，
@@ -261,7 +269,8 @@ def should_defer_unstable_event(
 
     if not last_signature or last_signature[0] != "active":
         return False
-    if reason in {"blocking_modal_present", "body_shard_only", "game_not_foreground", "game_window_missing"}:
+    if reason in {"blocking_modal_present", "body_shard_only", "game_not_foreground", "game_window_missing",
+                  "selection_layout_unverified"}:
         return False
     return int(unstable_streak) < max(1, int(exit_unstable_frames))
 

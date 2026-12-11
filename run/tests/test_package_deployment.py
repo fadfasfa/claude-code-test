@@ -68,13 +68,26 @@ def _package(
 
 
 def _write_runtime_cohort(root: Path, expected: dict[str, object]) -> None:
-    # Rollback tests deliberately mutate only the single role head. Full closure
-    # verification is exercised with real v4 fixture artifacts elsewhere.
+    # Runtime verification tests use this to represent an incomplete head.
     path = root / "snapshots/current.v4.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"schema_version": 4, "current_generation_id": expected["generation_id"],
                                "previous_generation_id": "", "recognition_catalog": expected.get("recognition_catalog", {}),
                                "previous_recognition_catalog": {}}), encoding="utf-8")
+
+
+def _dated_runtime_release(root: Path, timestamp: str):
+    from tests.support import v4_release
+
+    version = v4_release._version(data_path="data/distinct-runtime-revision")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(v4_release, "_version", lambda: version)
+        manifest = v4_release.make_release(root, patch)
+    path = root / "snapshots/generations" / manifest.generation_id / "manifest.json"
+    payload = json.loads(path.read_bytes())
+    payload["created_at"] = timestamp
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return manifest
 
 
 def _sidecar_pool_status(
@@ -120,12 +133,14 @@ def _sidecar_pool_status(
 
 
 @pytest.fixture(autouse=True)
-def _isolate_deployment_runtime(monkeypatch):
+def _isolate_deployment_runtime(tmp_path, monkeypatch):
     """目录轮转测试不得启动或检查本机正在运行的正式客户端。"""
 
     from tooling.build import deploy
 
     real_start_install = deploy._start_install
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata/Local"))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata/Roaming"))
     monkeypatch.setattr(deploy, "_start_install", lambda _executable: object())
     monkeypatch.setattr(
         deploy,
@@ -139,6 +154,28 @@ def _isolate_deployment_runtime(monkeypatch):
     return real_start_install
 
 
+def test_rollback_leaves_unchanged_head_and_directory_metadata_alone(tmp_path):
+    from tooling.build import deploy
+
+    root = deploy._packaged_var_dir()
+    assert root == tmp_path / "appdata/Local/HextechNexus/var"
+    head = root / "snapshots/current.v4.json"
+    head.parent.mkdir(parents=True)
+    head.write_bytes(b"old head")
+    snapshot = deploy._snapshot_runtime_cohort_state()
+    paths = (head, head.parent)
+    for path in paths:
+        os.utime(path, ns=(1_600_000_000_000_000_000,) * 2)
+    before = [path.stat().st_mtime_ns for path in paths]
+
+    deploy._restore_runtime_cohort_state(snapshot)
+
+    assert [path.stat().st_mtime_ns for path in paths] == before
+    head.write_bytes(b"changed head")
+    deploy._restore_runtime_cohort_state(snapshot)
+    assert head.read_bytes() == b"old head"
+
+
 def test_deploy_release_promotes_verified_copy_and_keeps_one_previous(tmp_path, monkeypatch):
     from tooling.build import deploy
 
@@ -149,6 +186,8 @@ def test_deploy_release_promotes_verified_copy_and_keeps_one_previous(tmp_path, 
     shortcut = tmp_path / "Hextech伴生终端.lnk"
     shortcut.write_text("shortcut", encoding="utf-8")
     shortcut_calls: list[tuple[Path, Path]] = []
+    launches = []
+    monkeypatch.setattr(deploy, "_start_install", launches.append)
     monkeypatch.setattr(deploy, "shutdown_existing_install", lambda *_args, **_kwargs: False)
     monkeypatch.setattr(deploy, "converge_desktop_shortcuts", lambda *_args, **_kwargs: ())
     monkeypatch.setattr(
@@ -169,6 +208,7 @@ def test_deploy_release_promotes_verified_copy_and_keeps_one_previous(tmp_path, 
     assert result.previous_dir is not None
     assert (result.previous_dir / "old.txt").read_text(encoding="utf-8") == "old"
     assert shortcut_calls == [(shortcut, target / "Hextech伴生终端.exe")]
+    assert launches == [shortcut if deploy.os.name == "nt" else target / deploy.APP_EXE_NAME]
     assert result.removed_shortcuts == ()
     assert result.restarted is False
     assert result.started is True
@@ -676,6 +716,7 @@ def test_deploy_rollback_retries_transient_busy_install_after_process_exit(tmp_p
 
 def test_deploy_verification_failure_restores_all_runtime_cohort_state(tmp_path, monkeypatch):
     from tooling.build import deploy
+    from hextech.modules.data.generation.release_store import read_head
 
     expected = _cohort_metadata()
     source = _package(tmp_path / "release", cohort=expected)
@@ -683,18 +724,21 @@ def test_deploy_verification_failure_restores_all_runtime_cohort_state(tmp_path,
     target.mkdir()
     (target / "old.txt").write_text("old", encoding="utf-8")
     runtime_root = tmp_path / "runtime"
-    original: dict[Path, bytes] = {}
-    for index, relative in enumerate(deploy.RUNTIME_COHORT_STATE_FILES):
-        path = runtime_root / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"marker": f"old-{index}"}), encoding="utf-8")
-        original[path] = path.read_bytes()
+    existing = _dated_runtime_release(runtime_root, "2000-01-01T00:00:00+00:00")
+    original = {runtime_root / relative: (runtime_root / relative).read_bytes()
+                for relative in deploy.RUNTIME_COHORT_STATE_FILES}
+    schedule = runtime_root / "state/data-service/refresh_schedule.v1.json"
+    schedule.parent.mkdir(parents=True)
+    schedule.write_bytes(b'{"test":"retain original bytes"}')
+    original[schedule] = schedule.read_bytes()
 
     monkeypatch.setattr(deploy, "_packaged_var_dir", lambda: runtime_root)
     monkeypatch.setattr(deploy, "shutdown_existing_install", lambda *_args, **_kwargs: True)
 
     def fail_after_candidate_switch(*_args, **_kwargs):
-        _write_runtime_cohort(runtime_root, expected)
+        head = read_head(runtime_root / "snapshots")
+        assert head["current_generation_id"] == expected["generation_id"]
+        assert head["previous_generation_id"] == existing.generation_id
         raise deploy.DeploymentError("cohort verification mismatch")
 
     monkeypatch.setattr(deploy, "verify_deployment", fail_after_candidate_switch)
@@ -704,10 +748,34 @@ def test_deploy_verification_failure_restores_all_runtime_cohort_state(tmp_path,
 
     assert all(path.read_bytes() == content for path, content in original.items())
     assert (target / "old.txt").read_text(encoding="utf-8") == "old"
+    assert (runtime_root / "snapshots/generations" / str(expected["generation_id"]) / "manifest.json").is_file()
 
 
-def test_deploy_failure_restores_v4_release_head_bytes(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("adopt_stats", "adopt_recognition"), [(True, True), (True, False), (False, True)])
+def test_deploy_adopts_newer_roles_independently(tmp_path, monkeypatch, adopt_stats, adopt_recognition):
+    from hextech.modules.data.generation.release_store import read_head
+    from tests.support.v4_release import make_release, _publish_independent_recognition_catalog
+    from tooling.build.deploy_cohort import adopt_verified_bundle_roles
+
+    seed, runtime = tmp_path / "seed", tmp_path / "runtime"
+    seed_manifest = make_release(seed, monkeypatch)
+    timestamp = "2000-01-01T00:00:00+00:00" if adopt_stats else "2099-01-01T00:00:00+00:00"
+    runtime_manifest = _dated_runtime_release(runtime, timestamp)
+    _publish_independent_recognition_catalog(seed if adopt_recognition else runtime)
+    seed_head, old_head = (read_head(root / "snapshots") for root in (seed, runtime))
+    assert adopt_verified_bundle_roles(seed, runtime) == (adopt_stats, adopt_recognition)
+    adopted = read_head(runtime / "snapshots")
+    assert adopted["current_generation_id"] == (seed_manifest.generation_id if adopt_stats else runtime_manifest.generation_id)
+    assert adopted["recognition_catalog"] == (seed_head if adopt_recognition else old_head)["recognition_catalog"]
+    assert adopted["previous_generation_id"] == (old_head["current_generation_id"] if adopt_stats else old_head["previous_generation_id"])
+    assert adopted["previous_recognition_catalog"] == old_head["recognition_catalog" if adopt_recognition else "previous_recognition_catalog"]
+    assert adopt_verified_bundle_roles(seed, runtime) == (False, False)
+    assert read_head(runtime / "snapshots") == adopted
+
+
+def test_deploy_rejects_unverified_existing_v4_head_before_launch(tmp_path, monkeypatch):
     from tooling.build import deploy
+    from hextech.modules.data.generation import SnapshotValidationError
 
     expected = _cohort_metadata()
     source = _package(tmp_path / "release", cohort=expected)
@@ -721,16 +789,10 @@ def test_deploy_failure_restores_v4_release_head_bytes(tmp_path, monkeypatch):
     before = journal_path.read_bytes()
 
     monkeypatch.setattr(deploy, "_packaged_var_dir", lambda: runtime_root)
-    monkeypatch.setattr(deploy, "shutdown_existing_install", lambda *_args, **_kwargs: True)
-    monkeypatch.setattr(deploy, "_start_install", lambda _executable: object())
+    monkeypatch.setattr(deploy, "shutdown_existing_install", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(deploy, "_start_install", lambda _executable: pytest.fail("must not launch candidate"))
 
-    def fail_after_candidate_switch(*_args, **_kwargs):
-        journal_path.write_bytes(b'{"phase":"new-prepared","marker":"candidate"}')
-        raise deploy.DeploymentError("promotion journal verification mismatch")
-
-    monkeypatch.setattr(deploy, "verify_deployment", fail_after_candidate_switch)
-
-    with pytest.raises(deploy.DeploymentError, match="promotion journal verification mismatch"):
+    with pytest.raises(SnapshotValidationError, match="invalid unified v4 release head"):
         deploy.deploy_release(source, target, lock_path=tmp_path / "deploy.lock")
 
     assert journal_path.read_bytes() == before

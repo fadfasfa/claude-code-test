@@ -482,7 +482,7 @@ def _body_shard_name_scores(
     template_matrix = _body_shard_suffix_matrix()
     scores: list[float] = []
     masks = list(name_masks or [])
-    for index, crop in enumerate(list(name_crops)[:SLOT_COUNT]):
+    for index, crop in enumerate(name_crops):
         mask = masks[index] if index < len(masks) else _name_text_mask(crop)
         suffix = _rightmost_two_glyphs(mask)
         if suffix is None or template_matrix.size == 0:
@@ -502,7 +502,7 @@ def _body_shard_name_scores(
 
 
 def _body_shard_scene_present(scores: Sequence[float]) -> bool:
-    ranked = sorted((float(score) for score in list(scores)[:SLOT_COUNT]), reverse=True)
+    ranked = sorted((float(score) for score in scores), reverse=True)
     if len(ranked) < 2:
         return False
     return bool(

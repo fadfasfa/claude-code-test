@@ -10,6 +10,7 @@ from pathlib import Path
 from PIL import Image
 
 from hextech.modules.session.selection_diagnostics import _reject_reparse_path
+from hextech.modules.vision.events import MAX_SLOT_COUNT, event_slot_count, observed_slot_panels
 
 
 def export_labelled_candidate(group: Path, truth: dict, output: Path, *, identity_bindings: dict | None = None) -> dict:
@@ -36,7 +37,7 @@ def export_labelled_candidate(group: Path, truth: dict, output: Path, *, identit
     for frame, annotation in zip(manifest["frames"], truth["frames"], strict=True):
         assets[frame["file"]] = (group / frame["file"]).read_bytes()
         rois = frame.get("slot_rois")
-        if not isinstance(rois, list) or len(rois) != 3:
+        if not isinstance(rois, list) or len(rois) != event_slot_count(frame):
             raise ValueError("saved_slot_geometry_missing")
         for slot in rois:
             for kind in ("name", "icon"):
@@ -113,7 +114,10 @@ def replay_group(group: Path, truth: dict, recognize) -> dict:
     seen = set()
     for index, (record, annotation) in enumerate(zip(manifest["frames"], annotations, strict=True)):
         expected = annotation.get("expected_slots")
-        if annotation.get("frame_index") != index or not isinstance(expected, list) or len(expected) != 3:
+        count = event_slot_count(record)
+        if not count or (count == MAX_SLOT_COUNT and not observed_slot_panels(record)):
+            raise ValueError("saved_slot_geometry_missing")
+        if annotation.get("frame_index") != index or not isinstance(expected, list) or len(expected) != count:
             raise ValueError("invalid_human_frame_truth")
         if any(value is not None and (not isinstance(value, str) or not value.isdecimal()) for value in expected):
             raise ValueError("truth_must_be_canonical_id_or_null")
@@ -144,7 +148,7 @@ def replay_group(group: Path, truth: dict, recognize) -> dict:
         event = recognize(frame)
         slots = event.get("slots", [])
         actual = [str(slots[i].get("augment_id") or "") if i < len(slots) and slots[i].get("state") == "ready" else ""
-                  for i in range(3)]
+                  for i in range(count)]
         for target, observed in zip(expected, actual, strict=True):
             evaluated += 1
             wrong += bool(observed and observed != target)
@@ -203,7 +207,8 @@ def replay_scene_group(group: Path) -> dict:
             frame.paste(image.convert("RGB"), (x1, y1))
         frame.info.update(hextech_roi_origin=(x1, y1), hextech_roi_size=(x2-x1, y2-y1))
         scene = detect_selection_scene(frame, layout_id=str(record.get("layout_id") or "saved"))
-        if not all(covered(apply_transform(box, frame.size, scene.transform)) for box in pick_card_panels(frame.size)):
+        if not all(covered(apply_transform(box, frame.size, scene.transform))
+                   for box in (scene.slot_panels or pick_card_panels(frame.size))):
             raise ValueError("scene_panels_not_captured")
         frames.append({"frame_index": index, "frame_id": record.get("frame_id"),
                        "captured_at": record.get("captured_at"), "image_sha256": digest,

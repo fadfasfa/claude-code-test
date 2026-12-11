@@ -89,7 +89,8 @@ def test_acceptance_reads_only_complete_generation() -> None:
     assert "publish(" not in source
 
 
-def test_production_evidence_builder_matches_acceptance_verifier(tmp_path: Path) -> None:
+@pytest.mark.parametrize("slot_count", [3, 4])
+def test_production_evidence_builder_matches_acceptance_verifier(tmp_path: Path, slot_count: int) -> None:
     context = GameContext(session_id="s1", observed_at=1, local_champion_id=ChampionId("24"))  # type: ignore[arg-type]
     vision = VisionSelection(
         session_id="s1",  # type: ignore[arg-type]
@@ -97,7 +98,7 @@ def test_production_evidence_builder_matches_acceptance_verifier(tmp_path: Path)
         observed_at=2,
         scene_state=VisionSceneState.ACTIVE,
         slots=tuple(
-            VisionSlot(index, VisionSlotState.READY, AugmentId("stable_ready")) for index in range(3)
+            VisionSlot(index, VisionSlotState.READY, AugmentId("stable_ready")) for index in range(slot_count)
         ),
     )
     model = RecommendationService().build(context, _snapshot_view(), vision=vision)
@@ -121,7 +122,8 @@ def test_production_evidence_builder_matches_acceptance_verifier(tmp_path: Path)
             "dpi_scale": 1.25,
         },
         screenshot=screenshot.name,
-        render_summary={"rows": [{"slot": index, "name": "测试", "status_code": "READY", "stats_text": "胜率 50.0% · 出场 1.0%"} for index in range(3)]},
+        render_summary={"rows": [{"slot": index, "name": "测试", "status_code": "READY", "stats_text": "胜率 50.0% · 出场 1.0%"} for index in range(slot_count)],
+                        "drawn_stat_slots": list(range(slot_count))},
     )
     path = write_evidence_bundle(bundle, tmp_path / "session.json")
 
@@ -129,6 +131,13 @@ def test_production_evidence_builder_matches_acceptance_verifier(tmp_path: Path)
     assert result["session_id"] == "s1"
     assert result["selection_revision"] == 1
     assert result["render_signature"] == bundle.render_signature
+    assert result["slot_count"] == slot_count
+    if slot_count == 4:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload["render"]["drawn_stat_slots"] = [0, 1, 2]
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        with pytest.raises(AcceptanceFailure, match="四槽绘制"):
+            verify_real_session_evidence(path, expected_generation_id="g1")
 
 
 def test_v2_evidence_rejects_render_signature_or_revision_mismatch(tmp_path: Path) -> None:

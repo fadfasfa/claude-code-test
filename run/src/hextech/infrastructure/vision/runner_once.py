@@ -72,7 +72,7 @@ def run_once_impl(
             if vision_sidecar.is_scoreboard_key_down():
                 event = tracker.block("scoreboard_key_down", scoreboard_key_down=True)
                 break
-            frame = vision_sidecar.capture_lol_game_frame()
+            frame = vision_sidecar.capture_lol_game_frame(preset_name=preset)
             if frame is None:
                 event = tracker.block("capture_unavailable")
                 break

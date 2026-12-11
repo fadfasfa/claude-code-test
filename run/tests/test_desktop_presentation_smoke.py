@@ -49,12 +49,15 @@ def test_native_desktop_presentation_smoke(request):
     from native_tk_runner import run_native_tk_case
     if run_native_tk_case(request.node.nodeid):
         return
+    from hextech.interfaces.desktop.foreground_audit import verified_foreground_report
     from hextech.interfaces.desktop.presentation_smoke import run_desktop_presentation_smoke
     report = run_desktop_presentation_smoke()
     assert report["state"] == "ok"
     assert report["no_external_owner"] and report["owner_hwnd"] == 0
     assert report["mapped"] and report["alpha"] == 1.0
-    assert report["foreground_unchanged"] and report["resources_closed"]
+    assert verified_foreground_report(report["foreground_audit"], owner_pid=report["fixture"]["process_id"],
+                                      foreground_unchanged=report["foreground_unchanged"])
+    assert report["resources_closed"]
     assert report["hide_ms"] <= 100
     assert all(case["panel_above"] for case in report["blockers"])
     assert not report["fixture"]["real_league_acceptance"]

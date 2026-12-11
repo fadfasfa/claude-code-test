@@ -9,6 +9,7 @@ from typing import Any, Literal, NotRequired, Protocol, TypedDict
 
 from hextech.modules.vision.layout import LayoutTransform, apply_transform
 from .display_geometry import (
+    SlotPanels,
     display_card_panels,
     display_geometry_metadata,
     display_stat_boxes,
@@ -186,31 +187,32 @@ def resolve_overlay_layout(
     synergy_heights: Sequence[int] | None = None,
     synergy_slots: Sequence[int] | None = None,
     expanded: bool = False,
+    slot_panels: SlotPanels = (),
 ) -> OverlayLayout:
     width, height = (int(value) for value in viewport_size)
     if width <= 1 or height <= 1:
         raise ValueError("overlay viewport is not ready")
     margin = max(_clamp(8, width * 0.008, 20), int(round(height * .04)))
-    card_panels = _card_panel_ratios((width, height))
+    card_panels = slot_panels or _card_panel_ratios((width, height))
     # 参数仅保留调用兼容：按钮/名称 ROI 的逐帧变换不再驱动显示几何。
     transform = LayoutTransform()
     card_boxes = [apply_transform(panel, (width, height), transform) for panel in card_panels]
-    card_y0 = card_boxes[0][1]
-    card_y1 = card_boxes[0][3]
-    card_height = card_y1 - card_y0
-    card_width = max(1, card_boxes[0][2] - card_boxes[0][0])
+    card_y0 = min(box[1] for box in card_boxes) if slot_panels else card_boxes[0][1]
+    card_height = min(box[3] - box[1] for box in card_boxes) if slot_panels else card_boxes[0][3] - card_y0
+    card_width = max(1, min(box[2] - box[0] for box in card_boxes) if slot_panels
+                     else card_boxes[0][2] - card_boxes[0][0])
     geometry_scale = min(card_width / 477.0, card_height / 768.0)
     geometry_scale = max(0.1, min(2.5, geometry_scale))
-    stat_boxes = list(display_stat_boxes((width, height)))
+    stat_boxes = list(display_stat_boxes((width, height), slot_panels))
     synergy_gap = max(8, int(round(16 * geometry_scale)))
     synergy_bottom = max(margin + 1, card_y0 - synergy_gap)
     rail = (card_boxes[0][0], margin, card_boxes[-1][2], synergy_bottom)
     requested_heights = (
-        [max(1, int(value)) for value in list(synergy_heights)[:3]]
+        [max(1, int(value)) for value in list(synergy_heights)[:len(card_boxes)]]
         if synergy_heights is not None
         else []
     )
-    count = len(requested_heights) if synergy_heights is not None else max(0, min(3, int(synergy_count)))
+    count = len(requested_heights) if synergy_heights is not None else max(0, min(len(card_boxes), int(synergy_count)))
     raw_slots = list(synergy_slots)[:count] if synergy_slots is not None else list(range(count))
     slots: list[int] = []
     for raw_slot in raw_slots:
@@ -376,7 +378,10 @@ def _draw_stat_panel(
         size = typography["synergy_title_px"]
         def measure(text: str, px: int) -> float:
             return metrics.width(text, px, True)
-        lines = _wrap_visual_text(row["status_text"], max_width=max(1, x1 - x0 - 12), font_size=size, measure=measure)
+        status = row["status_text"]
+        if row.get("fallback_reason") == "nonstandard_selection" and row["name"]:
+            status = f"{row['name']} · {status}"
+        lines = _wrap_visual_text(status, max_width=max(1, x1 - x0 - 12), font_size=size, measure=measure)
         line_height = metrics.line_height(size, True)
         capacity = max(1, (y1 - y0 - 4) // line_height)
         if len(lines) > capacity:
@@ -564,6 +569,7 @@ def draw_overlay_frame(
     expanded: bool = True,
     show_synergy: bool = True,
     exclusion_zones: Sequence[tuple[int, int, int, int]] = (),
+    slot_panels: SlotPanels = (),
 ) -> OverlayLayout:
     """绘制安全区外的统计与按槽位对齐联动。"""
 
@@ -571,18 +577,24 @@ def draw_overlay_frame(
     if viewport_size is None:
         viewport_size = (max(1, int(canvas.winfo_width())), max(1, int(canvas.winfo_height())))
     viewport_width, viewport_height = viewport_size
-    base_layout = resolve_overlay_layout(viewport_size, layout_transform=layout_transform)
+    if not slot_panels and any(row["slot"] == 3 for row in (*model["stats"], *model["synergies"])):
+        raise ValueError("four_slot_layout_unavailable")
+    base_layout = resolve_overlay_layout(viewport_size, layout_transform=layout_transform, slot_panels=slot_panels)
     card_boxes = base_layout["card_boxes"]
-    card_width = max(1, card_boxes[0][2] - card_boxes[0][0])
-    card_height = max(1, card_boxes[0][3] - card_boxes[0][1])
+    measure_boxes = card_boxes if slot_panels else card_boxes[:1]
+    card_width = max(1, min(box[2] - box[0] for box in measure_boxes))
+    card_height = max(1, min(box[3] - box[1] for box in measure_boxes))
     typography = resolve_overlay_typography(
         dpi_scale,
         card_size=(card_width, card_height),
     )
     metrics = canvas_text_metrics(canvas)
     size = max(8, int(30 * viewport_width / 2560 + .5))
+    if slot_panels:
+        size = max(8, min(size, round(30 * card_width / 477)))
+    geometry_metadata = display_geometry_metadata(viewport_size, slot_panels)
     metrics.bind_context((viewport_size, dpi_scale, expanded, repr(layout_transform),
-                          repr(display_geometry_metadata(viewport_size))))
+                          geometry_metadata["anchor_fingerprint"]))
     measurement_start = metrics.measurement_seconds
     hits_start, misses_start = metrics.hits, metrics.misses
     layout_ready_at = time.perf_counter()
@@ -609,7 +621,7 @@ def draw_overlay_frame(
     suppression_reason = "" if show_synergy else "synergy_display_disabled"
     margin = max(_clamp(8, viewport_width * 0.008, 20), int(round(viewport_height * .04)))
     synergy_gap = max(8, int(round(16 * typography["geometry_scale"])))
-    available_synergy_height = max(0, card_boxes[0][1] - synergy_gap - margin)
+    available_synergy_height = max(0, min(box[1] for box in measure_boxes) - synergy_gap - margin)
     required_synergy_height = (
         minimum_panel_height
         if expanded
@@ -627,6 +639,7 @@ def draw_overlay_frame(
         synergy_heights=synergy_heights,
         synergy_slots=[row["slot"] for row in synergy_rows],
         expanded=expanded,
+        slot_panels=slot_panels,
     )
     canvas_started_at = time.perf_counter()
     canvas.delete("all")
@@ -655,9 +668,11 @@ def draw_overlay_frame(
         layout["stage_indicator_box"] = indicator_box
         if safe(indicator_box):
             _draw_stage_indicator(canvas, indicator_box, indicator, typography=typography)
+    drawn_stat_slots: list[int] = []
     for box, row in zip(layout["stat_boxes"], prepared_stats):
         if safe(box):
             audit = _draw_stat_panel(canvas, box, row, typography=typography)
+            drawn_stat_slots.append(row["slot"])
             if audit is not None:
                 for entry in stats_diagnostics:
                     if entry["slot"] == audit["slot"]:
@@ -759,8 +774,11 @@ def draw_overlay_frame(
         perf_sink["missing_synergy_slots"] = missing_synergy_slots
         perf_sink["synergy_render"] = list(synergy_audits.values())
         perf_sink["display_layout"] = {
-            "contract": "fixed_card_layout_v2", "viewport": list(viewport_size),
-            **display_geometry_metadata(viewport_size),
+            "contract": "observed_four_card_layout" if slot_panels else "fixed_card_layout_v2",
+            "viewport": list(viewport_size),
+            **geometry_metadata,
+            "slot_count": len(card_boxes),
+            "stat_slots_drawn": drawn_stat_slots,
             "stats_text": stats_diagnostics,
             "safe_boxes": [list(box) for box in layout["stat_boxes"]],
             "card_boxes": [list(box) for box in layout["card_boxes"]],

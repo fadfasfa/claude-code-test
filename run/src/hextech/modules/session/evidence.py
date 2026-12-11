@@ -76,8 +76,14 @@ class SessionEvidenceBundle:
         if _evidence_float(self.window.get("dpi_scale")) <= 0:
             raise ValueError("evidence_window_dpi_missing")
         slots = self.vision.get("slots")
-        if not isinstance(slots, list) or len(slots) != 3:
+        count = self.vision.get("slot_count", 3)
+        if type(count) is not int or count not in (3, 4) or not isinstance(slots, list) or len(slots) != count:
             raise ValueError("evidence_vision_slots_missing")
+        if count == 4 and any(
+            not isinstance(slot, Mapping) or slot.get("index") != index or slot.get("state") != "ready"
+            for index, slot in enumerate(slots)
+        ):
+            raise ValueError("evidence_vision_slots_unconfirmed")
         if self.evidence_kind != "real_game_session":
             raise ValueError("evidence_kind_invalid")
         if self.schema_version >= 2:
@@ -94,8 +100,10 @@ class SessionEvidenceBundle:
             if str(self.render.get("render_signature") or "") != self.render_signature:
                 raise ValueError("evidence_render_signature_mismatch")
             rows = self.render.get("rows")
-            if not isinstance(rows, list) or len(rows) != 3:
+            if not isinstance(rows, list) or len(rows) != count:
                 raise ValueError("evidence_render_rows_missing")
+            if count == 4 and self.render.get("drawn_stat_slots") != list(range(count)):
+                raise ValueError("evidence_render_slots_incomplete")
 
 
 def _rows_with_context_identity(state: GameSessionState, render_rows: object) -> object:
@@ -151,7 +159,7 @@ def build_evidence_bundle(
     if "rows" not in supplied_render:
         supplied_render["rows"] = (
             [dict(item) for item in recommendation.augment_slots]
-            if recommendation and len(recommendation.augment_slots) == 3
+            if recommendation and vision and len(recommendation.augment_slots) == len(vision.slots)
             else [
                 {
                     "slot": slot.index,
@@ -183,6 +191,7 @@ def build_evidence_bundle(
             "session_id": str(vision.session_id) if vision else str(state.session_id),
             "epoch": int(vision.epoch) if vision else 0,
             "scene_state": vision.scene_state.value if vision else "",
+            "slot_count": len(vision.slots) if vision else 0,
             "slots": [
                 {
                     "index": slot.index,

@@ -28,6 +28,10 @@ PRESENTATION_P95_TARGET_MS = 100.0
 REROLL_READY_TARGET_MS = 900.0
 
 
+def _slot_count(value: Any = 3) -> int:
+    return value if type(value) is int and value in (3, 4) else 0
+
+
 def _coerce_float(value: Any, default: float = 0.0) -> float:
     try:
         return float(value)
@@ -137,13 +141,15 @@ def _full_ready_report(report: Mapping[str, Any], *, epoch: int) -> bool:
     source = report.get("source") if isinstance(report.get("source"), Mapping) else {}
     render = report.get("render") if isinstance(report.get("render"), Mapping) else {}
     rows = render.get("rows") if isinstance(render.get("rows"), list) else []
+    count = _slot_count(event.get("slot_count", 3))
     return bool(
         event.get("visible") is True
         and int(_coerce_float(source.get("selection_epoch"))) == epoch
-        and len(rows) >= 3
+        and count == 3
+        and len(rows) == count
         and all(
             isinstance(row, Mapping) and str(row.get("status_code") or "") == "READY"
-            for row in rows[:3]
+            for row in rows
         )
     )
 
@@ -219,10 +225,24 @@ def _bound_presentation_records(
             )
         )
         explicit_ready = "ready_frame" in presentation_state
+        bound_count = _slot_count(presentation_state.get("event_slot_count") or 3)
+        bound_slots = presentation_state.get("bound_slots")
         ready_frame = bool(presentation_state.get("ready_frame")) if explicit_ready else _full_ready_report(
             bound_report,
             epoch=epoch,
         )
+        if bound_count == 4:
+            ready_frame = bool(
+                ready_frame and presentation_state.get("state") == "composed"
+                and presentation_state.get("drawn_stat_slots") == list(range(4))
+                and isinstance(bound_slots, list) and len(bound_slots) == 4
+                and all(isinstance(slot, Mapping) and slot.get("slot") == index and slot.get("state") == "ready"
+                        and (slot.get("augment_id") or slot.get("name"))
+                        and slot.get("drawn_status_code") not in (None, "", "DETECTING", "STATS_PREPARING")
+                        for index, slot in enumerate(bound_slots))
+            )
+        else:
+            bound_slots = bound_report.get("slots")
         records.append(
             {
                 "event_written_at": written,
@@ -231,10 +251,13 @@ def _bound_presentation_records(
                 "draw_completed_at": _coerce_float(bound_timing.get("draw_completed_at")),
                 "presented_at": presented,
                 "selection_epoch": epoch,
-                "selection_revision": int(_coerce_float(source.get("selection_revision"))),
+                "selection_revision": int(_coerce_float(
+                    presentation_state.get("event_selection_revision") or source.get("selection_revision")
+                )),
+                "slot_count": bound_count,
                 "ready_frame": ready_frame,
-                "slots": [dict(item) for item in bound_report.get("slots", []) if isinstance(item, Mapping)]
-                if isinstance(bound_report.get("slots"), list)
+                "slots": [dict(item) for item in bound_slots if isinstance(item, Mapping)]
+                if isinstance(bound_slots, list)
                 else [],
             }
         )
@@ -242,7 +265,7 @@ def _bound_presentation_records(
 
 
 def _first_event_presentations(records: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
-    """每个原事件只计首次呈现；同事件后续内容升级仍留在原记录供三槽/重随验收。"""
+    """每个原事件只计首次呈现；同事件后续内容升级仍留在原记录供完整槽位和重随验收。"""
     first: dict[tuple[int, float], Mapping[str, Any]] = {}
     for record in records:
         key = (int(record["selection_epoch"]), float(record["event_written_at"]))
@@ -379,6 +402,7 @@ def _reroll_refresh_summary(
     seen: set[tuple[int, int]] = set()
     for item in observations:
         epoch = int(_coerce_float(item.get("selection_epoch")))
+        count = _slot_count(item.get("slot_count", 3))
         sequence = int(_coerce_float(item.get("mouse_event_sequence")))
         observed_at = _coerce_float(item.get("mouse_event_observed_at"))
         try:
@@ -389,7 +413,7 @@ def _reroll_refresh_summary(
             epoch <= 0
             or sequence <= 0
             or observed_at <= 0.0
-            or slot_index not in range(3)
+            or slot_index not in range(count)
             or str(item.get("transition_source") or "") != "async_mouse_down"
             or (epoch, sequence) in seen
         ):
@@ -404,12 +428,13 @@ def _reroll_refresh_summary(
                 int(_coerce_float(_slot_at(item.get("slots"), index).get("slot_generation"))),
                 str(_slot_at(item.get("slots"), index).get("augment_id") or ""),
             )
-            for index in range(3)
+            for index in range(count)
             if index != slot_index
         }
         transitions.append(
             {
                 "selection_epoch": epoch,
+                "slot_count": count,
                 "mouse_event_sequence": sequence,
                 "mouse_event_observed_at": observed_at,
                 "event_written_at": _coerce_float(item.get("event_written_at")),
@@ -443,6 +468,7 @@ def _reroll_refresh_summary(
             item
             for item in ordered_presentations
             if int(_coerce_float(item.get("selection_epoch"))) == epoch
+            and int(item.get("slot_count", 3)) == transition["slot_count"]
             and _coerce_float(item.get("presented_at")) >= observed_at
         ]
         detecting_at = 0.0
@@ -453,18 +479,17 @@ def _reroll_refresh_summary(
             target = _slot_at(item.get("slots"), slot_index)
             target_generation = int(_coerce_float(target.get("slot_generation")))
             target_state = str(target.get("state") or "")
+            if transition["slot_count"] == 4:
+                drawn_status = str(target.get("drawn_status_code") or "")
+                if not drawn_status:
+                    continue
+                if drawn_status in {"DETECTING", "STATS_PREPARING"}:
+                    target_state = "detecting"
             presented_at = _coerce_float(item.get("presented_at"))
             if target_generation < generation:
                 reappearance = True
             if target_generation >= generation and target_state != "ready" and detecting_at <= 0.0:
                 detecting_at = presented_at
-            if (
-                target_generation == generation
-                and target_state == "ready"
-                and str(target.get("augment_id") or "")
-            ):
-                ready_at = presented_at
-                break
             for other_index, baseline in transition["unchanged"].items():
                 other = _slot_at(item.get("slots"), int(other_index))
                 identity = (
@@ -473,6 +498,13 @@ def _reroll_refresh_summary(
                 )
                 if identity != baseline:
                     mutation = True
+            if (
+                target_generation == generation
+                and target_state == "ready"
+                and str(target.get("augment_id") or "")
+            ):
+                ready_at = presented_at
+                break
         feedback_at = detecting_at or ready_at
         if detecting_at > 0.0:
             detecting_samples.append((detecting_at - observed_at) * 1000.0)
@@ -487,6 +519,7 @@ def _reroll_refresh_summary(
         details.append(
             {
                 "selection_epoch": epoch,
+                "slot_count": transition["slot_count"],
                 "mouse_event_sequence": int(transition["mouse_event_sequence"]),
                 "transition_slot": slot_index,
                 "slot_generation": generation,
@@ -582,6 +615,15 @@ def build_real_session_performance_report(
         if str(item.get("session_id") or item.get("game_instance_id") or "") == selected
     ]
     eligible_epochs, excluded_epochs = _qualify_hextech_epochs(session_observations)
+    active_counts: dict[int, set[int]] = {}
+    for item in session_observations:
+        epoch = int(_coerce_float(item.get("selection_epoch")))
+        if (epoch in eligible_epochs and item.get("selection_type") == "hextech"
+            and item.get("scene_state") == "active" and item.get("selection_window_active") is True):
+            active_counts.setdefault(epoch, set()).add(_slot_count(item.get("slot_count", 3)))
+    epoch_slot_counts = {
+        epoch: next(iter(counts)) for epoch, counts in active_counts.items() if len(counts) == 1 and 0 not in counts
+    }
     captured_candidates = [
         item
         for item in session_observations
@@ -626,6 +668,7 @@ def build_real_session_performance_report(
         record
         for record in _bound_presentation_records(reports, session_id=selected)
         if int(record["selection_epoch"]) in eligible_epochs
+        and epoch_slot_counts.get(int(record["selection_epoch"])) == record["slot_count"]
     ]
     first_feedback_by_epoch: dict[int, float] = {}
     first_presented_by_epoch: dict[int, float] = {}
@@ -664,6 +707,21 @@ def build_real_session_performance_report(
     first_full_canvas["complete_epoch_count"] = len(first_full_canvas_samples)
     first_full_canvas["pass_coverage"] = bool(
         epoch_started_at and len(first_full_canvas_samples) == len(epoch_started_at)
+    )
+    first_full_canvas["by_slot_count"] = {}
+    for count in (3, 4):
+        expected = {epoch for epoch in epoch_started_at if epoch_slot_counts.get(epoch) == count}
+        samples = [
+            (first_presented_by_epoch[epoch] - epoch_started_at[epoch]) * 1000.0
+            for epoch in sorted(expected & set(first_presented_by_epoch))
+        ]
+        summary = _latency_summary(samples, target_p95_ms=FIRST_FULL_CANVAS_TARGET_MS)
+        summary["expected_epoch_count"] = len(expected)
+        summary["pass_coverage"] = bool(expected and len(samples) == len(expected))
+        summary["passed"] = summary["pass_coverage"] and summary["pass_p95"]
+        first_full_canvas["by_slot_count"][str(count)] = summary
+    all_layouts_passed = all(
+        row["passed"] for row in first_full_canvas["by_slot_count"].values() if row["expected_epoch_count"]
     )
     independent_presentations = _first_event_presentations(presentation_records)
     presentation_samples = [
@@ -713,6 +771,7 @@ def build_real_session_performance_report(
             first_full_canvas["pass_coverage"]
             and first_full_canvas_samples
             and first_full_canvas["p95_ms"] <= FIRST_FULL_CANVAS_TARGET_MS
+            and all_layouts_passed
         ),
         "event_written_to_presented": bool(
             len(presentation_samples) >= MIN_PRESENTATION_SAMPLES
@@ -750,6 +809,7 @@ def build_real_session_performance_report(
         "session_id": selected,
         "eligible_epoch_count": len(eligible_epochs),
         "eligible_epochs": sorted(eligible_epochs),
+        "epoch_slot_counts": {str(epoch): count for epoch, count in sorted(epoch_slot_counts.items())},
         "excluded_epochs_by_reason": excluded_epochs,
         "captured_observations": {
             "count": len(captured),

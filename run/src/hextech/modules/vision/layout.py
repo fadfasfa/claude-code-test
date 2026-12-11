@@ -1,7 +1,7 @@
 """Overlay V2 选择版式检测。
 
-本模块只在预期三卡区域内联合判断选择按钮与卡面结构，并返回当前帧的局部
-平移/缩放。它不识别海克斯内容、不写运行态，也不持久化窗口校准。
+本模块在当前帧联合判断选择按钮与卡面结构。三卡沿用现有局部变换，
+四卡从实际像素定位卡面。
 
 调用方: overlay.renderer、overlay.vision.sidecar、dev_checks; 关键依赖: numpy。
 """
@@ -13,6 +13,7 @@ from typing import Sequence
 
 import numpy as np
 from PIL import Image
+from hextech.modules.vision.events import FOUR_CARD_LAYOUT_ID
 
 
 BUTTON_CENTER_X = 0.50
@@ -36,6 +37,7 @@ CARD_BORDER_MIN_CONTRAST = 24.0
 CARD_BORDER_MIN_LUMINANCE = 75.0
 CARD_BORDER_SIDE_COVERAGE = 0.65
 CARD_BORDER_END_COVERAGE = 0.50
+CARD_OUTLINE_SCAN_REGION = (0.0, 0.09, 1.0, 0.75)
 
 CARD_PANELS_16_10 = (
     (0.198, 0.175, 0.384, 0.655),
@@ -72,10 +74,11 @@ class SceneObservation:
     layout_id: str
     button_box: tuple[int, int, int, int] | None
     button_blue_ratio: float
-    panel_scores: tuple[float, float, float]
+    panel_scores: tuple[float, ...]
     transform: LayoutTransform
     card_residue: bool
     reason: str = ""
+    slot_panels: tuple[tuple[float, float, float, float], ...] = ()
 
 
 def pick_card_panels(viewport_size: tuple[int, int]) -> tuple[tuple[float, float, float, float], ...]:
@@ -88,6 +91,8 @@ def pick_card_panels(viewport_size: tuple[int, int]) -> tuple[tuple[float, float
 
 def pick_slot_interaction_boxes(
     viewport_size: tuple[int, int],
+    *,
+    observed_panels: tuple[tuple[float, float, float, float], ...] = (),
 ) -> tuple[tuple[tuple[float, float, float, float], ...], ...]:
     """返回每槽卡面与下方重随按钮的归一化命中框。
 
@@ -96,15 +101,19 @@ def pick_slot_interaction_boxes(
     """
 
     interactions: list[tuple[tuple[float, float, float, float], ...]] = []
-    for panel in pick_card_panels(viewport_size):
+    baseline = pick_card_panels(viewport_size)
+    for panel in observed_panels or baseline:
         left, _top, right, bottom = panel
         center_x = (left + right) / 2.0
-        reroll_top = bottom + SLOT_REROLL_BUTTON_TOP_GAP
+        baseline_left, baseline_top, baseline_right, baseline_bottom = baseline[0]
+        sx = (right - left) / (baseline_right - baseline_left) if observed_panels else 1.0
+        sy = (bottom - _top) / (baseline_bottom - baseline_top) if observed_panels else 1.0
+        reroll_top = bottom + SLOT_REROLL_BUTTON_TOP_GAP * sy
         reroll = (
-            center_x - SLOT_REROLL_BUTTON_WIDTH / 2.0,
+            center_x - SLOT_REROLL_BUTTON_WIDTH * sx / 2.0,
             reroll_top,
-            center_x + SLOT_REROLL_BUTTON_WIDTH / 2.0,
-            reroll_top + SLOT_REROLL_BUTTON_HEIGHT,
+            center_x + SLOT_REROLL_BUTTON_WIDTH * sx / 2.0,
+            reroll_top + SLOT_REROLL_BUTTON_HEIGHT * sy,
         )
         interactions.append((panel, reroll))
     return tuple(interactions)
@@ -307,9 +316,9 @@ def _continuous_coverage(values: np.ndarray) -> float:
     return float(np.max(ends - starts) / values.size) if starts.size else 0.0
 
 
-def _panel_score(image: Image.Image, box: tuple[int, int, int, int]) -> float:
+def _panel_score(image: Image.Image, box: tuple[int, int, int, int], *, downsample: bool = True) -> float:
     crop = image.crop(box).convert("RGB")
-    if min(crop.size) >= CARD_PANEL_SCORE_DOWNSAMPLE * 16:
+    if downsample and min(crop.size) >= CARD_PANEL_SCORE_DOWNSAMPLE * 16:
         resampling = getattr(getattr(Image, "Resampling", Image), "NEAREST")
         crop = crop.resize(
             (
@@ -371,8 +380,99 @@ def _aligned_panel_score(image: Image.Image, definition: Sequence[float], transf
     return best
 
 
+def _four_card_outlines(
+    image: Image.Image,
+    button_box: tuple[int, int, int, int],
+    legacy_panels: Sequence[Sequence[float]],
+    transform: LayoutTransform,
+) -> tuple[tuple[tuple[float, float, float, float], ...], tuple[float, ...], bool]:
+    """Measure repeated card edges across the client instead of assuming four positions."""
+    left, top, right, bottom = _ratio_box(CARD_OUTLINE_SCAN_REGION, image.size)
+    x, y = image.info.get("hextech_roi_origin", (0, 0))
+    w, h = image.info.get("hextech_roi_size", image.size)
+    if not (x <= left and y <= top and x + w >= right and y + h >= bottom):
+        return (), (), False
+    scan = image.crop((left, top, right, bottom)).convert("L")
+    scan_width = min(scan.width, 576)
+    scan_height = round(scan.height * scan_width / scan.width)
+    if scan_width < 128 or scan_height < 64:
+        return (), (), False
+    # Max-pool the brightness mask so a real single-pixel outline survives downsampling.
+    rows = np.arange(scan_height) * scan.height // scan_height
+    bright = np.asarray(scan)[rows] >= CARD_BORDER_MIN_LUMINANCE
+    columns = np.arange(scan_width) * scan.width // scan_width
+    bright = np.logical_or.reduceat(bright, columns, axis=1)
+    # Single-pixel interruptions in a border are common at the downsampled resolution.
+    bright[1:-1] |= bright[:-2] & bright[2:]
+    runs = np.diff(np.pad(bright, ((1, 1), (0, 0))).astype(np.int8), axis=0)
+    outlines: list[tuple[int, int, int]] = []
+    for col in np.flatnonzero(np.count_nonzero(bright, axis=0) >= 0.43 * scan_height):
+        starts, stops = np.flatnonzero(runs[:, col] == 1), np.flatnonzero(runs[:, col] == -1)
+        index = int(np.argmax(stops - starts))
+        y1, y2 = int(starts[index]), int(stops[index])
+        if y2 - y1 < 0.43 * scan_height:
+            continue
+        if outlines and col - outlines[-1][0] <= 2 and abs(y1 - outlines[-1][1]) <= 4:
+            previous = outlines[-1]
+            outlines[-1] = (int(col), min(y1, previous[1]), max(y2, previous[2]))
+        else:
+            outlines.append((int(col), y1, y2))
+
+    candidates: list[tuple[int, int, int, int]] = []
+    for (x1, y1, b1), (x2, y2, b2) in zip(outlines, outlines[1:]):
+        if not 0.08 <= (x2 - x1) / scan_width <= 0.24 or max(abs(y1 - y2), abs(b1 - b2)) > 0.04 * scan_height:
+            continue
+        inset = max(2, round((x2 - x1) * .1))
+        end_x = slice(x1 + inset, x2 - inset)
+        top_edge = bright[max(0, min(y1, y2)-3):max(y1, y2)+9, end_x]
+        bottom_edge = bright[max(0, min(b1, b2)-9):max(b1, b2)+3, end_x]
+        if max(_continuous_coverage(np.any(edge, axis=0)) for edge in (top_edge, bottom_edge)) < CARD_BORDER_END_COVERAGE:
+            continue
+        # Use the bounded scale of the scan to convert measured edges to the source frame.
+        panel_box = (
+            max(left, left + int((x1 - 1) * (right - left) / scan_width)),
+            max(top, top + int((min(y1, y2) - 1) * (bottom - top) / scan_height)),
+            min(right, left + round((x2 + 2) * (right - left) / scan_width)),
+            min(bottom, top + round((max(b1, b2) + 1) * (bottom - top) / scan_height)),
+        )
+        if panel_box[3] < button_box[1]:
+            candidates.append(panel_box)
+    if len(candidates) < 3:
+        return (), (), False
+    if len(candidates) == 3:
+        known_centers = [(panel[0] + panel[2]) / 2.0 + transform.dx_ratio for panel in legacy_panels]
+        widths = [(box[2] - box[0]) / image.width for box in candidates]
+        outside_legacy = [
+            box for box in candidates
+            if min(abs((box[0] + box[2]) / (2 * image.width) - center) for center in known_centers) > .04
+        ]
+        expected_width = (legacy_panels[0][2] - legacy_panels[0][0]) * transform.scale
+        if len(outside_legacy) < 2 or max(widths) >= expected_width * .94:
+            return (), (), False
+    panels: list[tuple[tuple[float, float, float, float], float]] = []
+    for panel_box in candidates:
+        score = _panel_score(image, panel_box, downsample=False)
+        if score >= 0.58:
+            panels.append((tuple(value / image.size[index % 2] for index, value in enumerate(panel_box)), score))
+    if len(panels) < 3:
+        return (), (), False
+    if len(panels) != 4:
+        return (), (), True
+    boxes, scores = zip(*panels, strict=True)
+    widths = [box[2] - box[0] for box in boxes]
+    gaps = [after[0] - before[2] for before, after in zip(boxes, boxes[1:])]
+    if (
+        max(widths) > 1.16 * min(widths) or min(gaps) <= 0 or max(gaps) > 2.2 * min(gaps)
+        or max(box[1] for box in boxes) - min(box[1] for box in boxes) > 0.035
+        or max(box[3] for box in boxes) - min(box[3] for box in boxes) > 0.035
+        or abs((boxes[0][0] + boxes[-1][2]) / 2 - sum(button_box[::2]) / (2 * image.width)) > 0.055
+    ):
+        return (), (), True
+    return boxes, scores, False
+
+
 def detect_selection_scene(image: Image.Image, *, layout_id: str) -> SceneObservation:
-    """联合按钮和三卡面板判断单帧选择场景。"""
+    """用按钮和可测卡面结构判断单帧选择场景。"""
 
     button_box, blue_ratio = detect_expected_button(image)
     panel_defs = pick_card_panels(image.size)
@@ -394,10 +494,19 @@ def detect_selection_scene(image: Image.Image, *, layout_id: str) -> SceneObserv
 
     transform = _button_transform(button_box, image.size)
     panel_scores = tuple(_aligned_panel_score(image, box, transform) for box in panel_defs)
+    four_panels, four_scores, ambiguous = _four_card_outlines(image, button_box, panel_defs, transform)
+    if four_panels:
+        button_score = .42 * min(1.0, blue_ratio / .45)
+        return SceneObservation(
+            present=True, scene_state="candidate", score=round(button_score + .58 * sum(four_scores) / len(four_scores), 6),
+            layout_id=FOUR_CARD_LAYOUT_ID, button_box=button_box,
+            button_blue_ratio=round(blue_ratio, 6), panel_scores=four_scores,
+            transform=LayoutTransform(), card_residue=True, slot_panels=four_panels,
+        )
     passed_panels = sum(score >= 0.58 for score in panel_scores)
     panel_mean = sum(panel_scores) / 3.0
     score = min(1.0, 0.42 * min(1.0, blue_ratio / 0.45) + 0.58 * panel_mean)
-    present = passed_panels >= 2 and score >= 0.62
+    present = not ambiguous and passed_panels >= 2 and score >= 0.62
     return SceneObservation(
         present=present,
         scene_state="candidate" if present else "absent",
@@ -408,5 +517,5 @@ def detect_selection_scene(image: Image.Image, *, layout_id: str) -> SceneObserv
         panel_scores=tuple(round(value, 6) for value in panel_scores),
         transform=transform,
         card_residue=any(score >= 0.35 for score in panel_scores),
-        reason="" if present else "selection_layout_missing",
+        reason="selection_layout_unverified" if ambiguous else "" if present else "selection_layout_missing",
     )
