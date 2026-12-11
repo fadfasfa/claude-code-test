@@ -2,23 +2,79 @@
 set -eu
 
 protected_path='QuantProject/'
-zero='0000000000000000000000000000000000000000'
+remote_url=${2-}
+remote_commit_tips=''
+remote_checked=false
 
-while read local_ref local_sha remote_ref remote_sha
+# Inspect the objects actually being sent, without replacement objects or lazy fetches.
+export GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1
+
+is_zero_oid() {
+  case "$1" in
+    ''|*[!0]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+load_remote_commit_tips() {
+  remote_checked=true
+  if [ -z "$remote_url" ]; then
+    return
+  fi
+  # Use the push destination (including pushurl), not cached origin/* refs.
+  # Missing local objects or a failed query cannot establish a baseline.
+  if ! lookup_url=$(git ls-remote --get-url -- "$remote_url") || [ "$lookup_url" != "$remote_url" ]; then
+    echo 'Could not confirm that the remote query uses the push destination; checking the full history of new refs.' >&2
+    return
+  fi
+  if ! advertised_refs=$(git ls-remote -- "$remote_url" </dev/null); then
+    echo 'Could not confirm remote history; checking the full history of new refs.' >&2
+    return
+  fi
+  while read -r oid ref
+  do
+    case "$oid" in
+      ''|*[!0-9a-f]*) continue ;;
+    esac
+    if [ -n "$ref" ] && [ "$(git cat-file -t "$oid" 2>/dev/null)" = commit ]; then
+      remote_commit_tips="${remote_commit_tips}^${oid}
+"
+    fi
+  done <<EOF
+$advertised_refs
+EOF
+}
+
+while read -r local_ref local_sha remote_ref remote_sha
 do
-  if [ "$local_sha" = "$zero" ]; then
+  if is_zero_oid "$local_sha"; then
     continue
   fi
 
-  if [ "$remote_sha" = "$zero" ]; then
-    range="$local_sha"
-  else
-    range="$remote_sha..$local_sha"
+  if [ "$(git rev-parse --is-shallow-repository)" != false ]; then
+    echo 'Blocked: complete local history is required for the protected-path check.' >&2
+    exit 1
+  fi
+  if ! local_commit=$(git rev-parse --verify "$local_sha^{commit}" 2>/dev/null); then
+    echo "Blocked: cannot inspect $local_ref as a commit." >&2
+    exit 1
   fi
 
-  # 新 ref 保守检查全部可达历史；已有 ref 检查远端 tip 之后的全部提交。
-  # 不以最终净 diff 替代历史检查，也不依赖可能过时的 remote-tracking refs。
-  if ! commits=$(git rev-list "$range" --); then
+  if is_zero_oid "$remote_sha"; then
+    if [ "$remote_checked" = false ]; then
+      load_remote_commit_tips
+    fi
+    exclusions=$remote_commit_tips
+  else
+    if ! remote_commit=$(git rev-parse --verify "$remote_sha^{commit}" 2>/dev/null); then
+      echo "Blocked: cannot inspect the previous commit of $remote_ref." >&2
+      exit 1
+    fi
+    exclusions="^$remote_commit"
+  fi
+
+  # Check each outgoing commit, not just the net diff (add then delete still leaks).
+  if ! commits=$(printf '%s\n%s' "$local_commit" "$exclusions" | git rev-list --stdin --); then
     echo "Blocked: unable to enumerate outgoing commits." >&2
     exit 1
   fi
@@ -33,8 +89,8 @@ do
     else
       status=$?
       if [ "$status" -eq 1 ]; then
-        echo "Blocked: non-delete changes under $protected_path would be pushed."
-        echo "QuantProject is a local-private workspace; only deletion cleanup commits may touch it."
+        echo "Blocked: non-delete changes under $protected_path would be pushed." >&2
+        echo "QuantProject is a local-private workspace; only deletion cleanup commits may touch it." >&2
       else
         echo "Blocked: unable to inspect outgoing commit $commit." >&2
       fi

@@ -1,6 +1,6 @@
 ---
 name: scrapling-web-scraping
-description: 用于本仓评估、维护或扩展 Scrapling 网页抓取、动态页面获取、HTML 优先结构化抽取，以及判断 Scrapling 与 Firecrawl 的仓内取舍。旧 run/crawler 入口不存在；现行 runtime 位于 run/src/hextech/infrastructure/transport，仅在目标工作区和依赖可用时执行。
+description: 在 claudecode/run 中维护或扩展 Scrapling 生产 transport、业务来源接入与解析，或评估该生产链路是否替换为 Firecrawl。不用于普通网页浏览、公开资料搜索、网页总结或近期动态研究。
 ---
 
 # Scrapling 网页抓取评估
@@ -15,8 +15,8 @@ Scrapling 上游提供 adaptive selector、StealthyFetcher、Spider、持久 ses
 
 ## 触发
 
-- 用户明确提到 Scrapling、网页抓取、动态网页、adaptive selector、spider、现有 Scrapling 实现维护或爬虫替换评估。
-- 用户要求比较 Scrapling 与 Firecrawl，或判断 Firecrawl 是否应进入本仓抓取链路。
+- 用户要调整 `run` 的 Scrapling transport、业务来源、HTML/JSON 解析或采集验证；“网页抓取”“动态网页”单独出现不构成触发。
+- 用户要求比较 Scrapling 与 Firecrawl，并明确是为本仓 `run` 抓取链路选型。通用工具比较不触发。
 - 不用于普通代码维护、前端 UI、仓库清理、PR 审查或发布。
 
 ## 评估口径
@@ -29,7 +29,7 @@ Scrapling 上游提供 adaptive selector、StealthyFetcher、Spider、持久 ses
 
 ## 与全局研究和 Firecrawl 的边界
 
-- 普通开放网络发现、多来源研究和页面语义读取走用户级网络研究路由与 Exa，不调用本仓 Scrapling 生产 transport。
+- 普通开放网页查询、资料研究和阅读使用宿主现有工具；多来源研究按用户级网络研究路由选工具，明确近期动态再走近期研究。不调用本仓 Scrapling 生产 transport。
 - 已知业务来源、确定性 HTML/JSON、现有解析合同和 current/last-good 链路继续使用 Scrapling。
 - Firecrawl 只在整站 Crawl/Map、托管批量抓取、Webhook、LLM schema extraction、批量 PDF/OCR、跨地区托管代理或显著降低运维成本成为已确认需求时进入候选。
 - Firecrawl 不得成为 Scrapling 的自动 fallback。替换现行 transport 前必须另有迁移设计，说明第三方数据流、认证、成本／配额、保留策略、失败合同、来源 provenance、验证与回滚。

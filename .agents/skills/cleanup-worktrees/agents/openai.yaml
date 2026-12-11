@@ -1,4 +1,6 @@
 interface:
   display_name: "Cleanup Worktrees"
-  short_description: "Clean PR-merged managed worktree leftovers"
-  default_prompt: "Use $cleanup-worktrees to clean PR-merged managed Git worktree and branch leftovers in this repository."
+  short_description: "Audit or clean PR-merged worktree leftovers"
+  default_prompt: "Use $cleanup-worktrees audit to report PR-merged worktree leftovers in this repository."
+policy:
+  allow_implicit_invocation: false

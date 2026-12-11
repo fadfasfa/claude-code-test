@@ -1,19 +1,3 @@
-# Codex Skills 白名单
+# 仓库级 Codex Skills
 
-本目录是 `claudecode` 仓库级 Codex skill 白名单入口。
-
-当前保留的仓库级 skill：
-
-- `cleanup-worktrees`
-- `scrapling-web-scraping`
-
-详细触发场景见 `docs/当前规则/40-Agent与Skill.md`。没有列入本 README 的 skill 不视为默认启用。
-
-## Boundary
-
-- 默认使用简体中文输出计划、进展、风险、验证、审查和总结；生成计划文档、治理文档或任务总结时正文必须为简体中文，英文计划视为不合格。
-- 不保留 memory / learning promotion。
-- 不恢复旧 command、hook、自动 PR shipping、task resume 或高权限 worktree skill；`cleanup-worktrees` 只作为用户显性调用的 PR 合并残留清理入口。普通 merge 使用祖先关系，squash merge 必须通过唯一 merged PR、head/base 名称和 OID 证据链；dirty 与凭据类内容阻断，`audit` 类请求保持只读。
-- 新增 skill 必须先得到用户明确要求，并按 `AGENTS.md` 与当前事实源确认其必要性。
-- 其他 skill 不得覆盖 `AGENTS.md`、`docs/当前规则/10-工作区登记.md`、`docs/当前规则/20-Git与高危操作.md`、`docs/当前规则/30-验证与审查.md`、`docs/当前规则/40-Agent与Skill.md` 或用户本轮限制。
-- 未获当前任务授权时，不触碰 `run/**`、`sm2-randomizer/**`、`sms-monitor/**`、`heybox/**`、`subtitle_extractor/**` 或 `QuantProject/**`。
+本目录存放 Codex 的项目级 skill。活动入口与触发条件由 [Agent 与 Skill](../../docs/当前规则/40-Agent与Skill.md) 维护，不在本页重复列清单；没有用户授权不得借 skill 扩大业务写入范围。

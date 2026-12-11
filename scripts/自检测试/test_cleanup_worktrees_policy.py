@@ -3,7 +3,7 @@ from __future__ import annotations
 """cleanup-worktrees 规则回归测试。
 
 临时 Git fixture 覆盖普通合并、squash merge、硬干净状态和 expected-old-OID
-删除语义；文本测试只锁定两侧 Skill 必须共同保留的安全不变量。
+删除语义；文本测试锁定共享合同的安全不变量。
 """
 
 import subprocess
@@ -144,39 +144,24 @@ class CleanupWorktreesPolicyTextTests(unittest.TestCase):
         ):
             self.assertNotIn(old_wording, git_policy)
 
-    def test_skill_text_keeps_squash_and_cleanup_safety_invariants(self) -> None:
-        for path in SKILL_FILES:
-            text = path.read_text(encoding="utf-8")
-            with self.subTest(path=path):
-                self.assertIn("先用 `git status --short --untracked-files=all` 判断硬干净状态", text)
-                self.assertIn("普通 runtime/cache/log/data 的 `!!` 输出只报告", text)
-                self.assertIn("gh pr list --state merged --head <branch>", text)
-                self.assertIn("`headRefOid` 等于固定的 `candidate_oid`", text)
-                self.assertIn("`squash-merged-pr`", text)
-                self.assertIn("git update-ref -d refs/heads/<branch> <candidate_oid>", text)
-                self.assertIn("expected-old-OID 不匹配", text)
-                self.assertIn("Skill 不自动丢弃 dirty 内容", text)
-                for reason in (
-                    "pr-metadata-unavailable",
-                    "pr-head-oid-mismatch",
-                    "merge-commit-not-in-base",
-                    "ambiguous-merged-pr",
-                    "ref-changed-before-delete",
-                ):
-                    self.assertIn(reason, text)
-
-    def test_two_skill_copies_stay_in_sync(self) -> None:
-        """CC 与 Codex 各持一份 SKILL.md 双端执行；除 description 与入口声明行外，
-        正文必须逐行一致，否则两端清理行为会静默漂移。"""
-        def normalized(path: Path) -> list[str]:
-            lines = path.read_text(encoding="utf-8").splitlines()
-            return [
-                line for line in lines
-                if not line.startswith("description:") and "对话入口" not in line
-            ]
-
-        first, second = (normalized(path) for path in SKILL_FILES)
-        self.assertEqual(first, second)
+    def test_shared_cleanup_contract_keeps_squash_safety_invariants(self) -> None:
+        text = PR_POLICY_FILES[0].read_text(encoding="utf-8").split("## cleanup-worktrees 执行合同", 1)[1]
+        self.assertIn("先用 `git status --short --untracked-files=all` 判断硬干净状态", text)
+        self.assertIn("普通 runtime/cache/log/data 的 `!!` 输出只报告", text)
+        self.assertIn("gh pr list --state merged --head <branch>", text)
+        self.assertIn("`headRefOid` 等于固定的 `candidate_oid`", text)
+        self.assertIn("`squash-merged-pr`", text)
+        self.assertIn("git update-ref -d refs/heads/<branch> <candidate_oid>", text)
+        self.assertIn("expected-old-OID 不匹配", text)
+        self.assertIn("Skill 不自动丢弃 dirty 内容", text)
+        for reason in (
+            "pr-metadata-unavailable",
+            "pr-head-oid-mismatch",
+            "merge-commit-not-in-base",
+            "ambiguous-merged-pr",
+            "ref-changed-before-delete",
+        ):
+            self.assertIn(reason, text)
 
     def test_pr_fix_and_review_must_not_create_replacement_branch(self) -> None:
         for path in PR_POLICY_FILES:
