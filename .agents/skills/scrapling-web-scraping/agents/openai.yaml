@@ -1,4 +1,4 @@
 interface:
-  display_name: "Scrapling Web Scraping"
-  short_description: "Scrapling 实现、动态抓取与 Firecrawl 取舍边界"
-  default_prompt: "Use $scrapling-web-scraping to plan a safe Scrapling webpage extraction workflow."
+  display_name: "run · Scrapling 采集维护"
+  short_description: "限定 claudecode/run 的采集、解析与后端迁移评估"
+  default_prompt: "用 $scrapling-web-scraping 核对 claudecode/run 指定来源的解析与失败处理，先用离线样本复现，不运行生产采集。"

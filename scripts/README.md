@@ -29,3 +29,13 @@
 - 写入行为：只写 snapshot 缓存目录，不写 `run/data/raw/synergy/`，不发布、不提交、不清理旧数据。
 - 失败行为：浏览器启动和页面访问会做有限重试；页面最终失败时尽量保存当前 HTML 并在 manifest 记录失败与尝试次数；无法读取的响应会跳过。
 - 安全边界：不使用代理、stealth、验证码处理或 Cloudflare challenge 处理；使用非持久浏览器上下文，不保存 cookies/storage。
+
+## 本地验证
+
+在母仓根运行。测试中的仓库、分支和删除目标均是测试自身的临时夹具，不是实际工作树清理。
+
+```powershell
+python -B -X utf8 -m pytest -q -rs -p no:cacheprovider scripts/自检测试
+```
+
+样图 MCP 如因 `mcp`、`playwright` 或 Pillow 不可用跳过，不能当成已通过；只有改动涉及该入口、需要补测时才在具备对应依赖的隔离环境运行 `scripts/自检测试/test_ui_mockup_mcp.py`。测试是否运行以 pytest 的收集与跳过记录为准。独立业务目录按自己的项目约定验证，不从母仓回归推定线上行为。
