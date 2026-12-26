@@ -20,6 +20,7 @@ ACTIVE_MARKDOWN = (
     ROOT / ".agents/skills/README.md",
     ROOT / ".claude/README.md",
     *ROOT.glob(".agents/skills/*/SKILL.md"),
+    *ROOT.glob(".agents/skills/*/references/*.md"),
     *ROOT.glob(".claude/skills/*/SKILL.md"),
     *ROOT.glob(".claude/commands/*.md"),
 )
@@ -45,6 +46,39 @@ class GovernanceNavigationTests(unittest.TestCase):
                         self.assertTrue(destination.exists())
                         if relative.parts[:2] == ("docs", "历史归档"):
                             self.assertRegex(line, "历史|退役|归档")
+
+    def test_shortcuts_reach_the_intended_rule_sections(self):
+        # A working file path is not sufficient: a stale anchor drops the agent
+        # at the start of the Git manual instead of the selected operation.
+        for document in ACTIVE_MARKDOWN:
+            for link in LINK_TARGET.findall(document.read_text(encoding="utf-8")):
+                rel, _, anchor = link.partition("#")
+                if not anchor or "://" in rel:
+                    continue
+                page = (document.parent / rel).resolve() if rel else document
+                if page.parent not in (RULES, ROOT / "scripts"):
+                    continue
+                with self.subTest(source=document.relative_to(ROOT), target=link):
+                    headings = re.findall(
+                        r"(?m)^#{1,6} +(.+)$", page.read_text(encoding="utf-8")
+                    )
+                    keys = [
+                        re.sub(r"[^\w -]", "", h.strip().lower()).replace(" ", "-")
+                        for h in headings
+                    ]
+                    self.assertEqual(keys.count(anchor), 1)
+
+    def test_read_only_routes_do_not_require_entering_cleanup_or_pr_repair(self):
+        index = (ROOT / "docs/index.md").read_text(encoding="utf-8").splitlines()
+        review = next(row for row in index if row.startswith("| 只审查 |"))
+        self.assertIn("#只读-pr-审查)", review)
+        self.assertNotIn("#pr-修复后的推送规则)", review)
+        policy = (RULES / "20-Git与高危操作.md").read_text(encoding="utf-8")
+        assets = policy.split("## 高危资产\n", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("#需要单独授权的高危操作)", assets)
+        self.assertIn("#执行规则)", assets)
+        shared = policy.split("## cleanup-worktrees 执行合同", 1)[1].split("### ", 1)[0]
+        self.assertIn("#worktree-路径与-codex-使用边界)", shared)
 
     def test_workspace_registry_is_unique_and_points_inside_each_project(self):
         rows = re.findall(

@@ -1,31 +1,34 @@
 # Git 与高危操作
 
-本文件只维护 `claudecode` 仓库特有的保护资产、工作树路径、PR 修复、清理和发布边界。Codex 的普通分支、工作树、提交与普通推送授权语义以用户级 `AGENTS.md` 为唯一通用事实源；Claude Code 继续使用自己的用户级授权规则，本次 Codex 适配不扩大其权限。
+按任务选节。普通提交看授权基线、[验证](30-验证与审查.md#提交验证)和[格式](#commit-和-pr-语言)；推送先核以下两节。只有审计或清理才读末尾的完整合同。
 
 ## 本仓 Git 基线
 
-- 开始任务、保护无关脏改、精确暂存和完成后复核分别由根 `AGENTS.md` 与 `docs/当前规则/30-验证与审查.md` 约束，本文件不复述。
-- 普通推送授权不包含 PR、merge、tag、release、force push、rebase、历史重写、remote 变更、远端分支删除或任何清理动作。
-- 已登记的本地私有工作区与分支不得因普通提交或推送授权进入 public remote。
+- 各端权限独立。Codex 普通操作以用户级 `AGENTS.md` 为准，Claude Code 与反重力按各自授权，不继承下面的 PR 例外。
+- 普通推送不含创建或更新 PR、合并、标签、发布、强推、rebase、改历史、改 remote、删除远端分支或清理。
+- 先核[实际归属](10-工作区登记.md)和待推范围。普通授权不含向公开远端发布本地私有目录、分支或其历史。跨区或涉及保护资产时，先核[高危资产](#高危资产)及其后两节。
 
 ## 本机推送保护
 
-- 仓内 [pre-push 检查](../../.githooks/pre-push)是源码。正常 `git push` 运行安装在有效 Git hooks 目录的已验证副本，不从当前分支动态执行源码。用 `git rev-parse --git-path hooks/pre-push` 定位本机入口并用 SHA-256 核对与源码一致；检出脚本或通过单测不等于本机 hook 已启用。更新源码并验证后，同步本机副本；不需要更改 `core.hooksPath`。
-- 检查新增、修改和先加后删但仍将传出的 `QuantProject/` 提交。新分支只排除实际推送目标已公布、且本机可解析的提交尖端所覆盖的历史；未能确认的历史不视作远端已有。不用旧 remote-tracking refs 代替目标远端。
-- 改动 hook 后使用本地裸远端从正常 Git 入口验收；不以真实推送作为验证。hook 不替代提交范围和授权检查。
+- 先核真实目标和全部待推提交，不能只看末次差异。以 `git rev-parse --git-path hooks/pre-push` 定位有效副本，与[仓内源码](../../.githooks/pre-push)核 SHA-256。只看到源码、通过单测都不证明已启用。
+- 现有 hook 专门检查 `QuantProject/` 的非删除变更，先加后删仍会阻断。新分支只扣除实际推送目标已公布且本地能解析的历史，不拿旧跟踪引用代替。其他私有目录、分支和凭据仍须另核，不把 hook 放行当成批准。
+- 更新 hook 时先用本地裸仓从正常 Git 入口验收，再同步有效副本，保留 `core.hooksPath`。不用真实推送验证。
 
 ## PR 修复后的推送规则
 
-- 当前轮用户明确要求修复已有开放 PR 的审查意见、requested changes、CI/check failure 或等价 PR 修复闭环时，任务默认包含必要 commit 和普通 `git push` 到当前 PR 分支；不需要用户另写 `push` / `推送`。
-- 修复前必须确认当前分支对应唯一 open PR，且当前分支等于该 PR 的真实 `headRefName`。不匹配时停止，不得新建替代修复分支；允许把已存在的真实 PR head 分支绑定到新的 linked worktree。
-- PR 只读审查使用 GitHub API、`FETCH_HEAD` 或不落持久分支的临时 ref；禁止用 `git fetch origin pull/<编号>/head:pr-<编号>` 或等价命令留下 `pr-<编号>` 本地分支。
-- 触发条件必须是已有开放 PR 的修复闭环。普通“修复”“完成”“整理”“收尾”“验证”“本地 review”或“创建 PR”不构成 push 授权。
-- 用户明确要求“只改不提交”“不推送”“只验证”或“只审查”时，以用户限制为准，不执行 commit 或 push。
-- 推送前必须完成软检查：当前分支能对应唯一 open PR，且 PR head 分支等于当前分支；已运行最小有效验证和本地自审；准备推送前 staged 为空、无 tracked 未提交改动；既有 unrelated untracked 只报告，不暂存。
-- 遇到以下任一情况必须停止并报告，不推送：不在 PR 分支、找不到唯一 open PR、PR head 不匹配；当前分支 behind 或 diverged，需要 rebase、merge 或 force 才能推送；验证失败、触碰未授权保护范围，或 commit 会混入无关改动。
-- PR 修复后的推送授权只允许普通 `git push` 当前 PR 分支，不包含 PR merge、tag、release、force push、amend、rebase、历史重写、remote 变更或删除远端分支。
+**仅 Codex。** 本轮明确要求修复已有开放 PR 的审查意见、requested changes、失败检查或同等明确的该 PR 修复闭环时，才包含必要提交和向真实 head 分支普通推送。用户限制优先；普通修复、验证、收尾、本地 review、只读审查或创建 PR 均不触发。
+
+1. 修复前及推送前核当前分支唯一对应的 open PR，核 head 仓和真实 `headRefName`；同名 fork 不算同一目标。分支不符先停，不得新建替代修复分支。可按授权复用实际 head 的工作树，或给已有 head 绑定 linked worktree。
+2. 先做[最小验证与本地自审](30-验证与审查.md)，按范围提交。推前按[本机推送保护](#本机推送保护)查目标和历史。实际推送的 PR head 工作树须无暂存或未提交的 tracked 改动；无关 untracked 只报告，不纳入。不清理其他工作树。
+3. 目标不唯一、落后或分叉、需要 rebase、merge 或强推、验证失败、涉及未授权资产或混入他项时，不推送，说明实际情况。只改不提交、只验证、只审查或不推送等限制优先。
+
+## 只读 PR 审查
+
+只读取证用 GitHub API、`FETCH_HEAD` 或临时 ref，不以 `git fetch origin pull/<编号>/head:pr-<编号>` 等方式留下持久分支。仅本地审查不联系远端，证据不足说明缺口。审查不授权修复或推送。
 
 ## 高危资产
+
+涉及下列资产或跨区操作，先核[是否需要单独授权](#需要单独授权的高危操作)及[执行规则](#执行规则)，再判断能做哪一步。
 
 - `run/**` 中的原始数据、不可重建资产和当前脏树。
 - `QuantProject/**` 本地私有工作区，默认不发布到 public remote。
@@ -36,7 +39,7 @@
 
 ## 需要单独授权的高危操作
 
-- PR 创建或更新、merge、amend、tag、release、force push、remote 变更、远端分支删除和历史重写；普通 `git push` 按用户级 `AGENTS.md` 的一次授权语义执行。
+- PR 创建或更新、merge、amend、tag、release、force push、remote 变更、远端分支删除和历史重写。
 - discard / 清理类操作：`git reset --hard`、`git clean -fdx`、`git restore`、覆盖式 checkout、批量删除、批量移动、不可逆清理。
 - 跨工作区重构、批量格式化、迁移生成物或删除运行态目录。
 - 修改凭据、登录态、proxy、账号池或全局配置。
@@ -51,21 +54,45 @@
 
 ## Worktree 路径与 Codex 使用边界
 
+只列本地工作树时，核仓后用 `git worktree list --porcelain`，说明分支、detached 和锁定状态即可。不查远端、不枚举忽略项，不据此判定可删除。用户要求评估清理资格或执行清理，才进入[完整合同](#cleanup-worktrees-执行合同)。
+
+### 新建和复用工作树
+
 - Codex 通过命令行新建的 worktree 使用 `C:\Users\apple\worktrees\codex`，目录名包含仓库名与任务主题；新分支沿用用户级 `AGENTS.md` 的 `codex/` 命名。
 - Claude Code worktree root：`C:\Users\apple\_worktrees\cc`。
 - cleanup-only legacy worktree root：`C:\Users\apple\worktrees\claudecode-*`。该 root 只用于清理历史平铺 worktree，不作为新建 worktree 目标。
 - Codex App 已创建的 worktree 保持原路径并优先复用，不为了统一目录而移动或重建。已有分支若绑定工作树，Codex 直接进入该工作树；没有绑定时可安全签出，不创建替代分支。
-- Codex 发现同一任务已有分支或 worktree 且身份吻合时优先复用；自动命名碰撞时选择安全替代名称，用户指定目标与现有内容冲突时才停止询问，不覆盖。
-- Codex 新建的 worktree 默认基于已提交内容，不默默迁移未提交改动、运行数据、依赖目录或凭据；任务依赖这些内容时明确报告缺口。
+- 核身份后优先复用同任务现场。自动命名冲突选安全替代名；用户指定的目标确有冲突才问，不覆盖。
+- 新树从已提交内容开始；任务所需的本地改动、运行数据、依赖或凭据不随树迁移，缺失要说明。
 - Codex 完成任务后不自动合并、删除分支或清理 worktree。短期分支不设强制寿命；登记为本地私有或长期保留的分支和 worktree 不进入普通收尾清理。
+
+## Commit 和 PR 语言
+
+- commit message 格式：`<中文type>(<可选 scope>): <中文描述>`。
+- type 字典固定为：`修复`、`新增`、`文档`、`重构`、`杂项`、`试探`、`测试`。
+- scope 可选；优先用中文模块名，原始目录名或包名可读性更高时保留英文。
+- 首行不超过 72 字符，结尾不加句号。
+- 正文与首行之间空一行；正文使用陈述句，必要时分行列出关键事实，不使用 emoji。
+- PR 标题与该 PR 主 commit 首行一致，即中文 conventional 格式。
+- PR 正文使用三段中文小标题，顺序固定：`## 总结`、`## 验证`、`## 剩余风险`。
+- 三段内容均使用陈述短句；无内容时写“无”，不留空标题。
+- 不向仓库添加 `.github/pull_request_template.md`，避免影响非 agent 创建的 PR。
+- GitHub Web UI 自动生成的 `Merge pull request #N from ...` commit 不改写。
+- `git revert` / `git cherry-pick` 默认生成的 `Revert "..."` / `(cherry picked from ...)` 前缀保留英文；如手工补充说明，说明部分用中文。
+- 第三方自动化产生的英文 commit 与 PR 不在本规则约束内；agent 不主动改写其历史。
+- 用户当前轮明确要求英文 commit 或沿用上游英文模板时，该指令仅对该轮生效。
 
 ## cleanup-worktrees 执行合同
 
-这是 Codex 和 Claude 两端唯一的执行步骤。保留调用参数；`--repo PATH` 只能指向经核实的本仓或本仓 worktree，`--base REF` 必须可与远端 base 证据核对，不能降低合并判定或绕开保护；不能确认时只报告问题。
+先辨用途：只列工作树看[本地清单](#worktree-路径与-codex-使用边界)，只列本地分支用 `git branch --list`；列完即止。要核哪些能清才审计；实际清理须用户本轮明确动作和目标。
+
+Codex 和 Claude 共用本合同，保留调用参数；`--repo PATH` 只能指向经核实的本仓或本仓 worktree，`--base REF` 必须可与远端 base 证据核对，不能降低合并判定或绕开保护；不能确认时只报告问题。
 
 ### 先读边界
 
-- 操作前核对[工作区登记](10-工作区登记.md)的私有/保护范围，使用本页的 worktree 约定，按[验证与审查](30-验证与审查.md)交付结果。
+只限本地时不联系远端（包括 `gh`、`ls-remote` 和 fetch）。无法证实远端基线或 squash 合并就标未核、保留候选。
+
+- 先核[工作区登记](10-工作区登记.md)和[保护资产](#高危资产)。私有、长期、当前、锁定和 bare 工作树先排除。按[验证与审查](30-验证与审查.md#收尾报告)交付。
 - managed roots：`C:\Users\apple\worktrees\codex`、`C:\Users\apple\_worktrees\cc`。
 - cleanup-only legacy root：`C:\Users\apple\worktrees\claudecode-*`；只清理历史平铺 worktree，不作为新建目标。
 - transient review root：仓库内 `.claude/worktrees/agent-*`。
@@ -76,7 +103,7 @@
 1. 运行 `git status --short --untracked-files=all`、`git worktree list --porcelain`、`git for-each-ref --format='%(refname:short) %(upstream:short) %(upstream:track)' refs/heads/`。
 2. 解析 `origin/HEAD` 对应 base branch。默认清理模式可定向刷新：`git fetch --no-tags origin refs/heads/<base_branch>:refs/remotes/origin/<base_branch>`；审计模式不得 fetch。审计模式下远端 base 与本机不同时只标记 `base-stale-needs-fetch` / `needs-fetch-for-cleanup`。清理模式 fetch 失败时标记 `fetch-failed-skip`，保留依赖该 base 证据的候选，不把旧缓存当成现行合并证据。
 3. 对每个候选解析固定 `candidate_oid`。先运行 `git merge-base --is-ancestor <candidate_oid> <base>`，并用 `git rev-list --left-right --count <base>...<candidate_oid>` 验证 ahead=0；通过时记为祖先合并。
-4. 非祖先候选才调用 `gh pr list --state merged --head <branch> --limit 100 --json number,state,mergedAt,mergeCommit,headRefName,headRefOid,baseRefName`。只保留同时满足以下条件的记录：
+4. 对非祖先候选，仅在允许查询远端时调用 `gh pr list --state merged --head <branch> --limit 100 --json number,state,mergedAt,mergeCommit,headRefName,headRefOid,baseRefName`。只保留同时满足以下条件的记录：
    - 返回记录唯一，`state=MERGED` 且 `mergedAt` 非空；
    - `baseRefName` 等于解析后的 base branch，`headRefName` 等于候选分支；
    - `headRefOid` 等于固定的 `candidate_oid`；
@@ -96,7 +123,7 @@
 
 ### 清理与审计模式
 
-- `audit`、`audit worktrees`、`--dry-run`、`--audit`、`只审计`、`只看` 或 `列清单` 只输出审计结果，不 fetch、不删除。其余请求只有明确授权清理才进入下面步骤；启动模式不是对脏改或真实远端的额外授权。
+- 资格审计（`audit`、`audit worktrees`、`--dry-run`、`--audit`、只看哪些能清）只报告，不 fetch、不删除。仅在清理范围与动作明确获准时执行以下步骤，不附带丢弃脏改或操作真实远端的权限。
 - 对通过审计的硬干净 worktree，只执行普通 `git worktree remove <path>`。
 - 祖先合并分支仍用 `git branch -d <branch>`。
 - 已验证的 squash 分支仅在 worktree 移除成功且分支不再绑定其他 worktree 后，执行 `git update-ref -d refs/heads/<branch> <candidate_oid>`。expected-old-OID 不匹配时记为 `ref-changed-before-delete` 并保留分支。
@@ -111,22 +138,6 @@
 
 ### 输出
 
-- 默认清理模式输出 `removed worktrees`、`deleted local branches`、`deleted stale origin refs`、`skipped`。
-- 审计模式或异常降级时输出候选表，区分“祖先合并”和“GitHub 已验证 squash 合并”，并报告 PR 编号、结论和原因码。
+- 获准的清理模式输出 `removed worktrees`、`deleted local branches`、`deleted stale origin refs`、`skipped`。
+- 资格审计或异常降级时输出候选表，区分“祖先合并”和“GitHub 已验证 squash 合并”，并报告 PR 编号、结论和原因码。
 - 收尾说明是否定向 fetch、是否移除 worktree、是否删除本地分支或 stale `origin/*`、是否 stage/commit/push。
-
-## Commit 和 PR 语言
-
-- commit message 格式：`<中文type>(<可选 scope>): <中文描述>`。
-- type 字典固定为：`修复`、`新增`、`文档`、`重构`、`杂项`、`试探`、`测试`。
-- scope 可选；优先用中文模块名，原始目录名或包名可读性更高时保留英文。
-- 首行不超过 72 字符，结尾不加句号。
-- 正文与首行之间空一行；正文使用陈述句，必要时分行列出关键事实，不使用 emoji。
-- PR 标题与该 PR 主 commit 首行一致，即中文 conventional 格式。
-- PR 正文使用三段中文小标题，顺序固定：`## 总结`、`## 验证`、`## 剩余风险`。
-- 三段内容均使用陈述短句；无内容时写“无”，不留空标题。
-- 不向仓库添加 `.github/pull_request_template.md`，避免影响非 agent 创建的 PR。
-- GitHub Web UI 自动生成的 `Merge pull request #N from ...` commit 不改写。
-- `git revert` / `git cherry-pick` 默认生成的 `Revert "..."` / `(cherry picked from ...)` 前缀保留英文；如手工补充说明，说明部分用中文。
-- 第三方自动化产生的英文 commit 与 PR 不在本规则约束内；agent 不主动改写其历史。
-- 用户当前轮明确要求英文 commit 或沿用上游英文模板时，该指令仅对该轮生效。
